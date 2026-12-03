@@ -63,7 +63,9 @@ SVC="${SVC%.service}"
 [ -n "$SVC" ] && say "     rclone service: $SVC ($(systemctl is-active "$SVC" 2>/dev/null), $(systemctl is-enabled "$SVC" 2>/dev/null))" \
               || warn "no rclone systemd service found"
 if [ -n "$SVC" ]; then
-  UNIT_MP="$(systemctl cat "$SVC" 2>/dev/null | grep -oE 'rclone mount [^ ]+ [^ ]+' | awk '{print $4}' | head -1)"
+  # Mount point = 2nd argument after "mount" in ExecStart (not the Description).
+  UNIT_MP="$(systemctl show -p ExecStart --value "$SVC" 2>/dev/null | grep -oE 'argv\[\]=[^;]*' | head -1              | awk '{for(i=1;i<=NF;i++) if($i=="mount"){print $(i+2); exit}}')"
+  [ -n "$UNIT_MP" ] && say "     rclone service mount point: $UNIT_MP"
   SVC_USER="$(systemctl show -p User --value "$SVC" 2>/dev/null)"
   if [ -n "$UNIT_MP" ] && [ "$UNIT_MP" != "$HOST_VAULT" ]; then
     bad "rclone service mounts $UNIT_MP but the bot uses $HOST_VAULT  <-- notes go to the wrong place"
@@ -154,6 +156,7 @@ if [ -n "$(ls -A "$HOST_VAULT" 2>/dev/null)" ]; then
   ok "stranded files moved to $RESCUE/stranded (mount point is empty again)"
 fi
 
+systemctl enable "$SVC" >>"$LOG" 2>&1 && ok "$SVC enabled at boot"
 systemctl restart "$SVC"
 for _ in $(seq 1 30); do is_rclone_mounted "$HOST_VAULT" && break; sleep 1; done
 is_rclone_mounted "$HOST_VAULT" && ok "Google Drive mounted at $HOST_VAULT" \
