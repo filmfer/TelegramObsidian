@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
-from storage.emergency_export import mirror_note, save_fallback
+from storage.emergency_export import mirror_content, save_fallback
 
 logger = logging.getLogger(__name__)
 
@@ -202,5 +202,5 @@ def write_note_to_vault(note: Dict[str, Any]) -> Optional[str]:
         save_fallback(note_rel, full_note)
         return None
     # Second copy outside the rclone/Drive chain (agent-data volume).
-    mirror_note(note_rel)
+    mirror_content(note_rel, full_note)
     return note_rel
