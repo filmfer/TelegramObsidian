@@ -58,25 +58,36 @@ else
   bad "container mounts $CT_SRC but .env says $HOST_VAULT"
 fi
 
-SVC="$(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -E '^rclone.*\.service$' | head -1)"
-SVC="${SVC%.service}"
-[ -n "$SVC" ] && say "     rclone service: $SVC ($(systemctl is-active "$SVC" 2>/dev/null), $(systemctl is-enabled "$SVC" 2>/dev/null))" \
-              || warn "no rclone systemd service found"
+# Several rclone units may exist (old setups). Pick the one whose ExecStart
+# mounts the bot's vault path, preferring an active one, then an enabled one.
+mount_point_of() {
+  systemctl show -p ExecStart --value "$1" 2>/dev/null | grep -oE 'argv\[\]=[^;]*' | head -1 \
+    | awk '{for(i=1;i<=NF;i++) if($i=="mount"){print $(i+2); exit}}'
+}
+SVC=""; UNIT_MP=""; FALLBACK=""
+for unit in $(systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -E '^rclone.*\.service$'); do
+  u="${unit%.service}"; mp="$(mount_point_of "$u")"
+  say "     rclone unit $u: mounts '${mp:-?}' ($(systemctl is-active "$u" 2>/dev/null), $(systemctl is-enabled "$u" 2>/dev/null))"
+  [ "$mp" = "$HOST_VAULT" ] || continue
+  if systemctl is-active -q "$u"; then SVC="$u"; break; fi
+  if [ -z "$FALLBACK" ] || systemctl is-enabled -q "$u"; then FALLBACK="$u"; fi
+done
+SVC="${SVC:-$FALLBACK}"
 if [ -n "$SVC" ]; then
-  # Mount point = 2nd argument after "mount" in ExecStart (not the Description).
-  UNIT_MP="$(systemctl show -p ExecStart --value "$SVC" 2>/dev/null | grep -oE 'argv\[\]=[^;]*' | head -1              | awk '{for(i=1;i<=NF;i++) if($i=="mount"){print $(i+2); exit}}')"
-  [ -n "$UNIT_MP" ] && say "     rclone service mount point: $UNIT_MP"
+  UNIT_MP="$HOST_VAULT"
   SVC_USER="$(systemctl show -p User --value "$SVC" 2>/dev/null)"
-  if [ -n "$UNIT_MP" ] && [ "$UNIT_MP" != "$HOST_VAULT" ]; then
-    bad "rclone service mounts $UNIT_MP but the bot uses $HOST_VAULT  <-- notes go to the wrong place"
-  fi
+  ok "using rclone unit $SVC for $HOST_VAULT"
+else
+  bad "no rclone unit mounts $HOST_VAULT  <-- nothing brings Drive back after a reboot"
 fi
 
 rc() { if [ -n "${SVC_USER:-}" ] && [ "$SVC_USER" != "root" ]; then sudo -u "$SVC_USER" rclone "$@"; else rclone "$@"; fi; }
 count_md() { tar -tzf "$1" 2>/dev/null | grep -c '\.md$' || true; }
 
-is_rclone_mounted() { [ "$(findmnt -n -o FSTYPE --mountpoint "$1" 2>/dev/null)" = "fuse.rclone" ]; }
-is_dead_mount()     { findmnt -n --mountpoint "$1" >/dev/null 2>&1 && ! timeout 10 ls "$1" >/dev/null 2>&1; }
+# Read /proc/self/mountinfo directly: findmnt may miss FUSE mounts.
+fstype_of()         { awk -v mp="$1" '$5==mp{for(i=7;i<=NF;i++) if($i=="-"){print $(i+1); exit}}' /proc/self/mountinfo | tail -1; }
+is_rclone_mounted() { [ "$(fstype_of "$1")" = "fuse.rclone" ]; }
+is_dead_mount()     { [ -n "$(fstype_of "$1")" ] && ! timeout 10 ls "$1" >/dev/null 2>&1; }
 
 if is_rclone_mounted "$HOST_VAULT"; then
   if is_dead_mount "$HOST_VAULT"; then bad "$HOST_VAULT: rclone mount is DEAD (transport endpoint not connected)"
@@ -142,22 +153,28 @@ fi
 
 (cd "$BOT_DIR" && docker compose stop) >>"$LOG" 2>&1 && ok "bot stopped"
 
-if findmnt -n --mountpoint "$HOST_VAULT" >/dev/null 2>&1; then
+LIVE=0
+if is_rclone_mounted "$HOST_VAULT" && ! is_dead_mount "$HOST_VAULT"; then
+  LIVE=1; ok "Drive mount is live — no unmount needed"
+elif grep -q " $HOST_VAULT " /proc/self/mountinfo; then
   systemctl stop "$SVC" 2>>"$LOG"
-  fusermount -uz "$HOST_VAULT" 2>/dev/null || umount -l "$HOST_VAULT" 2>/dev/null
+  fusermount3 -uz "$HOST_VAULT" 2>/dev/null || fusermount -uz "$HOST_VAULT" 2>/dev/null || umount -l "$HOST_VAULT" 2>/dev/null
+  grep -q " $HOST_VAULT " /proc/self/mountinfo && { bad "could not unmount $HOST_VAULT (another unit re-mounts it?)"; exit 1; }
 fi
-findmnt -n --mountpoint "$HOST_VAULT" >/dev/null 2>&1 && { bad "could not unmount $HOST_VAULT"; exit 1; }
 
 mkdir -p "$HOST_VAULT"
 [ -n "${SVC_USER:-}" ] && [ "$SVC_USER" != "root" ] && chown "$SVC_USER" "$HOST_VAULT"
-if [ -n "$(ls -A "$HOST_VAULT" 2>/dev/null)" ]; then
+if [ "$LIVE" -eq 1 ] && [ -s "$RESCUE/stranded-under-mount.tgz" ]; then
+  mkdir -p "$RESCUE/stranded" && tar -xzf "$RESCUE/stranded-under-mount.tgz" -C "$RESCUE/stranded"
+  ok "stranded files extracted from backup for upload (left in place under the mount)"
+elif [ "$LIVE" -eq 0 ] && [ -n "$(ls -A "$HOST_VAULT" 2>/dev/null)" ]; then
   mkdir -p "$RESCUE/stranded"
   mv "$HOST_VAULT"/* "$HOST_VAULT"/.[!.]* "$RESCUE/stranded/" 2>/dev/null
   ok "stranded files moved to $RESCUE/stranded (mount point is empty again)"
 fi
 
 systemctl enable "$SVC" >>"$LOG" 2>&1 && ok "$SVC enabled at boot"
-systemctl restart "$SVC"
+[ "$LIVE" -eq 1 ] || systemctl restart "$SVC"
 for _ in $(seq 1 30); do is_rclone_mounted "$HOST_VAULT" && break; sleep 1; done
 is_rclone_mounted "$HOST_VAULT" && ok "Google Drive mounted at $HOST_VAULT" \
   || { bad "rclone did not mount — see: journalctl -u $SVC -n 50"; exit 1; }

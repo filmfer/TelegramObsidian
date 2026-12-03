@@ -61,14 +61,16 @@ def mirror_note(note_rel: str) -> Optional[str]:
         logger.warning("Refusing to mirror unsafe note path: %s", note_rel)
         return None
     src = Path(vault_root) / note_rel
-    if not src.is_file():
-        logger.debug("mirror_note: source missing, skipping %s", note_rel)
-        return None
     # Mirror the whole relative tree (category folders) inside the export root.
     parts = [p for p in Path(note_rel).parts if p not in ("", ".")]
     safe_parts = [_guard_component(p, f"item{i}") for i, p in enumerate(parts)]
     dest = export_root().joinpath(*safe_parts)
     try:
+        # Inside the try: on a dead FUSE mount even is_file() raises OSError,
+        # and a mirror failure must never fail a note the vault already holds.
+        if not src.is_file():
+            logger.debug("mirror_note: source missing, skipping %s", note_rel)
+            return None
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)  # copy2 preserves mtime (useful for dashboards)
         logger.info("Emergency mirror: %s -> %s", note_rel, dest.relative_to(export_root()))

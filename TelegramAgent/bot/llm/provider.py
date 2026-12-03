@@ -129,6 +129,18 @@ def _provider_from_model(model: str) -> str:
     return prefix
 
 
+def _litellm_model_id(model: str) -> str:
+    """Model id as litellm accepts it: legacy ``zhipu/`` becomes ``zai/``.
+
+    Without this, a ``zhipu/...`` entry in LLM_MODEL/LLM_FALLBACKS passes the
+    credential check (via _provider_from_model) but litellm rejects it with
+    "LLM Provider NOT provided", wasting minutes before the fallback runs.
+    """
+    if model.startswith("zhipu/"):
+        return "zai/" + model[len("zhipu/"):]
+    return model
+
+
 _RATE_LIMIT_HINTS = (
     "429",
     "quota",
@@ -356,7 +368,7 @@ async def litellm_acompletion(
     import litellm
 
     response = await litellm.acompletion(
-        model=model,
+        model=_litellm_model_id(model),
         messages=[
             {"role": "system", "content": system},
             {"role": "user", "content": user},
@@ -440,7 +452,7 @@ async def chat_vision(
     for model in chain:
         try:
             response = await litellm.acompletion(
-                model=model,
+                model=_litellm_model_id(model),
                 messages=[
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": content},
