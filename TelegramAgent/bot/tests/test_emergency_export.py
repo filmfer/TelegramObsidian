@@ -16,6 +16,7 @@ from storage.emergency_export import (  # noqa: E402
     _guard_component,
     export_all,
     export_root,
+    mirror_content,
     mirror_note,
     note_write_lag,
     save_fallback,
@@ -150,6 +151,15 @@ def test_write_note_to_vault_falls_back_when_vault_unwritable():
     assert rel is None
     saved = list(export_root().rglob("*lost-note.md"))
     assert saved and "keep me" in saved[0].read_text(encoding="utf-8")
+
+
+def test_mirror_content_does_not_reread_vault():
+    # The vault copy may be unreadable right after the write (rclone EIO);
+    # mirror_content must use the in-memory text.
+    out = mirror_content("Social Media/eio-note.md", "from memory")
+    assert out == "Social Media/eio-note.md"
+    assert (export_root() / out).read_text(encoding="utf-8") == "from memory"
+    assert not (Path(_TMP) / "Social Media" / "eio-note.md").exists()
 
 
 if __name__ == "__main__":

@@ -80,16 +80,15 @@ def mirror_note(note_rel: str) -> Optional[str]:
         return None
 
 
-def save_fallback(note_rel: str, content: str) -> Optional[str]:
-    """Write a note straight into the export root when the vault write failed.
+def _write_export(note_rel: str, content: str) -> Optional[Path]:
+    """Write ``content`` at the sanitized ``note_rel`` under the export root.
 
-    Used when /data/vault is unusable (e.g. a dead rclone FUSE mount raising
-    "Transport endpoint is not connected"), so the summary is never lost.
-    Returns the export-relative path, or None on failure (always logged).
+    Returns the destination path, or None for an unsafe path or a failed
+    write (always logged). Never raises.
     """
     note_rel = note_rel.replace("\\", "/")
     if note_rel.startswith("/") or note_rel.startswith("..") or "//" in note_rel:
-        logger.warning("Refusing unsafe fallback path: %s", note_rel)
+        logger.warning("Refusing unsafe export path: %s", note_rel)
         return None
     parts = [p for p in Path(note_rel).parts if p not in ("", ".")]
     safe_parts = [_guard_component(p, f"item{i}") for i, p in enumerate(parts)]
@@ -97,11 +96,38 @@ def save_fallback(note_rel: str, content: str) -> Optional[str]:
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")
-        logger.critical("Vault write failed — note saved ONLY in emergency export: %s", dest)
-        return dest.relative_to(export_root()).as_posix()
+        return dest
     except Exception as e:
-        logger.error(f"Emergency fallback write failed for {note_rel}: {e}", exc_info=True)
+        logger.error(f"Emergency export write failed for {note_rel}: {e}", exc_info=True)
         return None
+
+
+def mirror_content(note_rel: str, content: str) -> Optional[str]:
+    """Mirror a just-written note from memory (not by re-reading the vault).
+
+    Re-reading from the rclone FUSE mount right after the write can fail with
+    EIO while the file is still uploading; the caller already holds the text.
+    Returns the export-relative path, or None on failure (always logged).
+    """
+    dest = _write_export(note_rel, content)
+    if dest is None:
+        return None
+    logger.info("Emergency mirror: %s", dest.relative_to(export_root()).as_posix())
+    return dest.relative_to(export_root()).as_posix()
+
+
+def save_fallback(note_rel: str, content: str) -> Optional[str]:
+    """Write a note straight into the export root when the vault write failed.
+
+    Used when /data/vault is unusable (e.g. a dead rclone FUSE mount raising
+    "Transport endpoint is not connected"), so the summary is never lost.
+    Returns the export-relative path, or None on failure (always logged).
+    """
+    dest = _write_export(note_rel, content)
+    if dest is None:
+        return None
+    logger.critical("Vault write failed — note saved ONLY in emergency export: %s", dest)
+    return dest.relative_to(export_root()).as_posix()
 
 
 def export_all() -> dict:
