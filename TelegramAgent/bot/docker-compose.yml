@@ -8,7 +8,15 @@ services:
       # Bind mount to the host folder where the Obsidian vault lives
       # (rclone mount or a synced Google Drive directory).
       # Default: uses the OBSIDIAN_VAULT_HOST_PATH env var from .env
-      - ${OBSIDIAN_VAULT_HOST_PATH:-/srv/obsidian-vault}:/data/vault
+      # propagation rslave: if rclone mounts (or re-mounts) Google Drive AFTER
+      # the container started — e.g. after a reboot or an rclone crash — the
+      # container still sees the live mount instead of the empty local folder
+      # underneath it (notes would otherwise never reach Drive).
+      - type: bind
+        source: ${OBSIDIAN_VAULT_HOST_PATH:-/srv/obsidian-vault}
+        target: /data/vault
+        bind:
+          propagation: rslave
       # Persist the dedup/pending-queue SQLite DB across rebuilds
       - agent-data:/app/data
     # No host ports exposed — the bot uses Telegram polling (outbound HTTPS only).

@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from storage.emergency_export import mirror_note, save_fallback
+
 logger = logging.getLogger(__name__)
 
 # Only allow safe folder/filename characters; blocks path traversal (../, etc.)
@@ -152,7 +154,6 @@ def write_note_to_vault(note: Dict[str, Any]) -> Optional[str]:
     mapped = _normalize_categories(note)
     folder_name = mapped[0]
     folder_path = Path(vault_root) / folder_name
-    folder_path.mkdir(parents=True, exist_ok=True)
 
     title = note.get("title", "Untitled")
     date_str = datetime.now().strftime("%Y-%m-%d")
@@ -189,11 +190,17 @@ def write_note_to_vault(note: Dict[str, Any]) -> Optional[str]:
 
     full_note = f"---\n{frontmatter_yaml}---\n\n{markdown_body}\n"
 
+    note_rel = f"{folder_name}/{filename}"
     try:
+        folder_path.mkdir(parents=True, exist_ok=True)
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(full_note)
         logger.info(f"Note written to: {file_path}")
-        return str(file_path.relative_to(vault_root))
     except Exception as e:
         logger.error(f"Failed to write note: {e}")
+        # Vault unusable (e.g. dead rclone mount): keep the summary anyway.
+        save_fallback(note_rel, full_note)
         return None
+    # Second copy outside the rclone/Drive chain (agent-data volume).
+    mirror_note(note_rel)
+    return note_rel

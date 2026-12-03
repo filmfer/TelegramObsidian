@@ -18,6 +18,7 @@ from storage.emergency_export import (  # noqa: E402
     export_root,
     mirror_note,
     note_write_lag,
+    save_fallback,
     scan_hazardous_notes,
 )
 
@@ -110,6 +111,45 @@ def _count_recent(vault: str) -> int:
 def test_mirror_note_uses_subdir_in_export():
     out = mirror_note("Programming/new note.md")
     assert out == "Programming/new note.md"
+
+
+def test_save_fallback_writes_into_export():
+    out = save_fallback("AI/2026-12-03-fallback.md", "---\ntitle: x\n---\nbody\n")
+    assert out == "AI/2026-12-03-fallback.md"
+    assert (export_root() / out).read_text(encoding="utf-8").endswith("body\n")
+
+
+def test_save_fallback_rejects_unsafe_paths():
+    assert save_fallback("../escape.md", "x") is None
+    assert save_fallback("/abs.md", "x") is None
+
+
+def test_write_note_to_vault_mirrors_note():
+    from storage.vault_writer import write_note_to_vault
+
+    rel = write_note_to_vault({"title": "Mirror Check", "categories": ["ai"], "content": "c"})
+    assert rel is not None
+    assert (Path(_TMP) / rel).is_file()
+    assert (export_root() / rel).is_file(), "note was not mirrored to the emergency export"
+
+
+def test_write_note_to_vault_falls_back_when_vault_unwritable():
+    from storage import vault_writer
+
+    # A regular file as vault root: mkdir under it fails like a dead FUSE mount.
+    blocker = Path(_TMP) / "blocked_vault"
+    blocker.write_text("not a dir", encoding="utf-8")
+    old = os.environ["OBSIDIAN_VAULT_PATH"]
+    os.environ["OBSIDIAN_VAULT_PATH"] = str(blocker)
+    try:
+        rel = vault_writer.write_note_to_vault(
+            {"title": "Lost Note", "categories": ["finance"], "content": "keep me"}
+        )
+    finally:
+        os.environ["OBSIDIAN_VAULT_PATH"] = old
+    assert rel is None
+    saved = list(export_root().rglob("*lost-note.md"))
+    assert saved and "keep me" in saved[0].read_text(encoding="utf-8")
 
 
 if __name__ == "__main__":
