@@ -6,23 +6,67 @@
 Category folders live at the vault root (created by vault_writer).
 Reads config/category_taxonomy.yaml for protected folders, manual merges
 and the note-count threshold.
+
+The vault is an rclone FUSE mount of Google Drive, where every file
+operation is a Drive API call. apply_merge is therefore paced and bounded:
+- each note is written once at its destination, then the source is deleted
+  (never rewrite-then-rename a file rclone is still uploading);
+- ORGANIZE_DELAY_S pause between notes, at most ORGANIZE_MAX_NOTES per run;
+- it stops after _MAX_CONSECUTIVE_ERRORS failures in a row (dead mount);
+- no git inside the vault: moves are journaled to ORGANIZE_JOURNAL_DIR on
+  the local agent-data volume instead.
 """
 from __future__ import annotations
 
 import logging
 import os
 import shutil
-import subprocess
+import time
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
+from storage.emergency_export import mirror_content
+
 logger = logging.getLogger(__name__)
 
 # Folders that are never touched by the organizer
 _RESERVED_PREFIXES = ("00_", "90_", "99_")
+
+_MAX_CONSECUTIVE_ERRORS = 3
+
+
+def _delay_s() -> float:
+    try:
+        return max(0.0, float(os.getenv("ORGANIZE_DELAY_S", "0.5")))
+    except ValueError:
+        return 0.5
+
+
+def _max_notes() -> int:
+    try:
+        return max(1, int(os.getenv("ORGANIZE_MAX_NOTES", "100")))
+    except ValueError:
+        return 100
+
+
+def _journal_dir() -> Path:
+    return Path(os.getenv("ORGANIZE_JOURNAL_DIR", "data/organize_journal"))
+
+
+@dataclass
+class MergeReport:
+    """Outcome of apply_merge_report()."""
+
+    moved: int = 0
+    failed: int = 0
+    remaining: int = 0  # notes left for a later run (cap reached or aborted)
+    aborted: bool = False  # stopped after repeated errors
+    journal: Optional[str] = None
+    errors: List[str] = field(default_factory=list)
 
 
 def _taxonomy_path() -> Path:
@@ -176,22 +220,22 @@ def make_keyword_suggester() -> Callable[[str, List[str]], Optional[str]]:
     return suggest
 
 
-def _rewrite_frontmatter(note: Path, new_category: str, old_category: str) -> bool:
-    """Set category=new_category, keep old as tag; True if file changed."""
-    try:
-        text = note.read_text(encoding="utf-8", errors="ignore")
-    except OSError as e:
-        logger.error(f"Could not read {note}: {e}")
-        return False
+def _retag(text: str, new_category: str, old_category: str) -> Optional[str]:
+    """Return ``text`` with category=new_category and the old one kept as tag.
+
+    None when the note has no parsable frontmatter (it is then left in place).
+    """
     if not text.startswith("---"):
-        return False
+        return None
     end = text.find("\n---", 3)
     if end == -1:
-        return False
+        return None
     try:
         fm = yaml.safe_load(text[3:end]) or {}
     except yaml.YAMLError:
-        return False
+        return None
+    if not isinstance(fm, dict):
+        return None
 
     fm["category"] = new_category
     tags = fm.get("tags") or []
@@ -203,45 +247,93 @@ def _rewrite_frontmatter(note: Path, new_category: str, old_category: str) -> bo
     fm["tags"] = tags
 
     body = text[end + 4:]
-    new_text = "---\n" + yaml.dump(fm, allow_unicode=True, sort_keys=False) + "---" + body
-    try:
-        note.write_text(new_text, encoding="utf-8")
-        return True
-    except OSError as e:
-        logger.error(f"Could not write {note}: {e}")
-        return False
+    return "---\n" + yaml.dump(fm, allow_unicode=True, sort_keys=False) + "---" + body
 
 
-def apply_merge(vault_root: str, plan: List[Tuple[str, str, int]]) -> int:
+def _move_note(note: Path, dst_dir: Path, vault: Path, new_category: str,
+               old_category: str) -> Optional[Path]:
+    """Write the retagged note at its destination, then delete the source.
+
+    Returns the destination, or None when the note has no frontmatter (left in
+    place). Raises OSError on filesystem failure; the source is only deleted
+    after the destination was written, so a failure never loses the note.
     """
-    Execute the plan: move notes, update frontmatter, git-commit once.
-    Returns the number of notes moved. Never raises.
-    """
+    text = note.read_text(encoding="utf-8", errors="ignore")
+    new_text = _retag(text, new_category, old_category)
+    if new_text is None:
+        return None
+    dest = dst_dir / note.name
+    if dest.exists():
+        dest = dst_dir / f"{note.stem}-moved{note.suffix}"
+    dest.write_text(new_text, encoding="utf-8")
+    note.unlink()
+    mirror_content(dest.relative_to(vault).as_posix(), new_text)
+    return dest
+
+
+def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> MergeReport:
+    """Execute the plan, paced and bounded for the rclone mount. Never raises."""
     vault = Path(vault_root)
-    moved = 0
+    report = MergeReport()
+    budget = _max_notes()
+    delay = _delay_s()
+    streak = 0
+    journal: List[str] = []
+
+    def _fail(what: str, e: Exception) -> None:
+        nonlocal streak
+        streak += 1
+        report.failed += 1
+        report.errors.append(f"{what}: {e}")
+        logger.error(f"organize: {what} failed: {e}")
+        if streak >= _MAX_CONSECUTIVE_ERRORS:
+            report.aborted = True
+            logger.error("organize: %d errors in a row — stopping (vault mount unhealthy?)",
+                         streak)
+
     for folder, target, _count in plan:
+        if report.aborted:
+            break
         src_dir = vault / folder
         dst_dir = vault / target
-        if not src_dir.is_dir():
+        try:
+            if not src_dir.is_dir():
+                continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            notes = sorted(src_dir.glob("*.md"))
+        except OSError as e:
+            _fail(f"listing {folder}", e)
             continue
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        for note in list(src_dir.glob("*.md")):
-            if _rewrite_frontmatter(note, target, folder):
-                dest = dst_dir / note.name
-                if dest.exists():
-                    dest = dst_dir / f"{note.stem}-moved{note.suffix}"
-                try:
-                    shutil.move(str(note), str(dest))
-                    moved += 1
-                except OSError as e:
-                    logger.error(f"Move failed for {note}: {e}")
-        # Move sub-category folders as units — sub-structure is preserved
+
+        for idx, note in enumerate(notes):
+            if report.aborted or report.moved >= budget:
+                report.remaining += len(notes) - idx
+                break
+            try:
+                dest = _move_note(note, dst_dir, vault, target, folder)
+            except OSError as e:
+                _fail(f"moving {note.relative_to(vault)}", e)
+                continue
+            streak = 0
+            if dest is not None:
+                report.moved += 1
+                journal.append(f"{note.relative_to(vault).as_posix()}\t"
+                               f"{dest.relative_to(vault).as_posix()}")
+            if delay:
+                time.sleep(delay)
+
+        if report.aborted or report.remaining:
+            continue  # leave sub-folders and the source folder for the next run
+
+        # Sub-category folders move as units (one Drive rename each).
         try:
             subdirs = [s for s in src_dir.iterdir() if s.is_dir()]
         except OSError as e:
-            logger.warning(f"Could not list {src_dir} sub-folders: {e}")
+            _fail(f"listing {folder} sub-folders", e)
             subdirs = []
         for sub in subdirs:
+            if report.aborted:
+                break
             dest = dst_dir / sub.name
             if dest.exists():
                 logger.warning(
@@ -250,39 +342,50 @@ def apply_merge(vault_root: str, plan: List[Tuple[str, str, int]]) -> int:
                 continue
             try:
                 shutil.move(str(sub), str(dest))
+                streak = 0
+                journal.append(f"{sub.relative_to(vault).as_posix()}/\t"
+                               f"{dest.relative_to(vault).as_posix()}/")
             except OSError as e:
-                logger.error(f"Sub-folder move failed for {sub}: {e}")
+                _fail(f"moving sub-folder {sub.relative_to(vault)}", e)
+            if delay:
+                time.sleep(delay)
         try:
             src_dir.rmdir()  # only succeeds when empty
         except OSError:
             logger.warning(f"Folder {src_dir} not empty after merge — left in place")
 
-    if moved:
-        _git_commit(vault, plan, moved)
-        _append_log(vault, plan, moved)
-    return moved
+    if journal:
+        report.journal = _write_journal(journal)
+        _append_log(vault, plan, report)
+    return report
 
 
-def _git_commit(vault: Path, plan: List[Tuple[str, str, int]], moved: int) -> None:
-    if not (vault / ".git").exists():
-        return
-    summary = ", ".join(f"{f}→{t}" for f, t, _ in plan[:5])
+def apply_merge(vault_root: str, plan: List[Tuple[str, str, int]]) -> int:
+    """Execute the plan; returns the number of notes moved. Never raises."""
+    return apply_merge_report(vault_root, plan).moved
+
+
+def _write_journal(lines: List[str]) -> Optional[str]:
+    """Record ``src<TAB>dest`` per move on the local volume (manual undo)."""
+    path = _journal_dir() / f"organize-{datetime.now().strftime('%Y%m%d_%H%M%S')}.tsv"
     try:
-        subprocess.run(["git", "add", "-A"], cwd=vault, check=True, timeout=60)
-        subprocess.run(
-            ["git", "commit", "-m", f"organize: merged {moved} notes ({summary})"],
-            cwd=vault, check=True, timeout=60, capture_output=True,
-        )
-    except (subprocess.SubprocessError, OSError) as e:
-        logger.warning(f"Git commit after organize failed: {e}")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("source\tdestination\n" + "\n".join(lines) + "\n", encoding="utf-8")
+        return str(path)
+    except OSError as e:
+        logger.warning(f"Could not write organize journal: {e}")
+        return None
 
 
-def _append_log(vault: Path, plan: List[Tuple[str, str, int]], moved: int) -> None:
+def _append_log(vault: Path, plan: List[Tuple[str, str, int]], report: MergeReport) -> None:
     log_file = vault / "10_Categories" / "_organize_log.md"
-    log_file.parent.mkdir(parents=True, exist_ok=True)
-    lines = [f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** — moved {moved} notes:"]
+    status = " (stopped after errors)" if report.aborted else (
+        f" ({report.remaining} left for next run)" if report.remaining else "")
+    lines = [f"- **{datetime.now().strftime('%Y-%m-%d %H:%M')}** — "
+             f"moved {report.moved} notes{status}:"]
     lines += [f"  - `{f}` → `{t}` ({c} notes)" for f, t, c in plan]
     try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
         with open(log_file, "a", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n")
     except OSError as e:

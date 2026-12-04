@@ -79,7 +79,7 @@ from storage.vault_writer import (
     warn_if_not_mountpoint,
     write_note_to_vault,
 )
-from storage.vault_organizer import apply_merge, build_merge_plan, make_keyword_suggester
+from storage.vault_organizer import apply_merge_report, build_merge_plan, make_keyword_suggester
 from storage.dashboard import write_dashboard
 from storage.emergency_export import (
     export_all,
@@ -1238,13 +1238,22 @@ async def organize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("❌ Cancelled — nothing was moved.")
         return
 
-    await query.edit_message_text("🧹 Moving notes…")
-    moved = await asyncio.to_thread(apply_merge, VAULT_PATH, plan)
-    context.user_data.pop("organize_plan", None)
     await query.edit_message_text(
-        f"✅ Organized! {moved} notes moved.\n"
-        "Frontmatter updated, old categories kept as tags; a git commit was written."
+        "🧹 Moving notes slowly (Google Drive rate limits)… this can take a few minutes."
     )
+    report = await asyncio.to_thread(apply_merge_report, VAULT_PATH, plan)
+    context.user_data.pop("organize_plan", None)
+    lines = [f"✅ Organized: {report.moved} notes moved."]
+    if report.aborted:
+        lines[0] = f"⚠️ Stopped after repeated errors: {report.moved} notes moved."
+        lines.append("Google Drive / the vault mount looks unhealthy — check it, then run /organize again.")
+    elif report.remaining:
+        lines.append(f"{report.remaining} notes left — run /organize again to continue.")
+    if report.failed and not report.aborted:
+        lines.append(f"{report.failed} notes could not be moved (see logs).")
+    lines.append("Old categories kept as tags. Undo list saved on the server"
+                 + (f": {report.journal}" if report.journal else "."))
+    await query.edit_message_text("\n".join(lines))
 
 
 async def _link_job(update, context, url, status):
