@@ -145,10 +145,17 @@ def export_all() -> dict:
     if not root.is_dir():
         return {"files": 0, "bytes": 0, "errors": [f"vault missing: {root}"]}
 
+    dest_resolved = dest_root.resolve()
     for f in root.rglob("*"):
         # Skip vault-internal directories.
         if any(part in _EXCLUDED_DIRS for part in f.relative_to(root).parts):
             continue
+        # Never re-mirror our own output if the export dir sits inside the vault.
+        try:
+            f.resolve().relative_to(dest_resolved)
+            continue
+        except ValueError:
+            pass
         if not f.is_file():
             continue
         rel = f.relative_to(root)
