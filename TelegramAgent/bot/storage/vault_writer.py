@@ -21,6 +21,8 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from storage.emergency_export import mirror_content, save_fallback
+
 logger = logging.getLogger(__name__)
 
 # Only allow safe folder/filename characters; blocks path traversal (../, etc.)
@@ -156,7 +158,6 @@ def write_note_to_vault(note: Dict[str, Any]) -> Optional[str]:
     mapped = _normalize_categories(note)
     folder_name = mapped[0]
     folder_path = Path(vault_root) / folder_name
-    folder_path.mkdir(parents=True, exist_ok=True)
 
     title = note.get("title", "Untitled")
     date_str = datetime.now().strftime("%Y-%m-%d")
@@ -193,19 +194,29 @@ def write_note_to_vault(note: Dict[str, Any]) -> Optional[str]:
 
     # Exclusive create ("x"): two notes with the same title on the same day
     # get -2, -3… suffixes instead of the second silently overwriting the first.
-    for n in range(1, _MAX_NAME_COLLISIONS + 1):
-        suffix = "" if n == 1 else f"-{n}"
-        file_path = folder_path / f"{date_str}-{slug}{suffix}.md"
-        try:
-            with open(file_path, "x", encoding="utf-8") as f:
-                f.write(full_note)
-        except FileExistsError:
-            continue
-        except OSError as e:
-            logger.error("Failed to write note %s: %s", file_path, e)
-            return None
-        logger.info(f"Note written to: {file_path}")
-        return str(file_path.relative_to(vault_root))
-    logger.error("Failed to write note: %d files named %s-%s*.md already exist",
-                 _MAX_NAME_COLLISIONS, date_str, slug)
-    return None
+    note_rel = None
+    try:
+        folder_path.mkdir(parents=True, exist_ok=True)
+        for n in range(1, _MAX_NAME_COLLISIONS + 1):
+            suffix = "" if n == 1 else f"-{n}"
+            file_path = folder_path / f"{date_str}-{slug}{suffix}.md"
+            try:
+                with open(file_path, "x", encoding="utf-8") as f:
+                    f.write(full_note)
+            except FileExistsError:
+                continue
+            note_rel = f"{folder_name}/{file_path.name}"
+            logger.info(f"Note written to: {file_path}")
+            break
+    except Exception as e:
+        logger.error(f"Failed to write note: {e}")
+        # Vault unusable (e.g. dead rclone mount): keep the summary anyway.
+        save_fallback(f"{folder_name}/{date_str}-{slug}.md", full_note)
+        return None
+    if note_rel is None:
+        logger.error("Failed to write note: %d files named %s-%s*.md already exist",
+                     _MAX_NAME_COLLISIONS, date_str, slug)
+        return None
+    # Second copy outside the rclone/Drive chain (agent-data volume).
+    mirror_content(note_rel, full_note)
+    return note_rel

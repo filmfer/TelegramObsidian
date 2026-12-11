@@ -61,21 +61,73 @@ def mirror_note(note_rel: str) -> Optional[str]:
         logger.warning("Refusing to mirror unsafe note path: %s", note_rel)
         return None
     src = Path(vault_root) / note_rel
-    if not src.is_file():
-        logger.debug("mirror_note: source missing, skipping %s", note_rel)
-        return None
     # Mirror the whole relative tree (category folders) inside the export root.
     parts = [p for p in Path(note_rel).parts if p not in ("", ".")]
     safe_parts = [_guard_component(p, f"item{i}") for i, p in enumerate(parts)]
     dest = export_root().joinpath(*safe_parts)
     try:
+        # Inside the try: on a dead FUSE mount even is_file() raises OSError,
+        # and a mirror failure must never fail a note the vault already holds.
+        if not src.is_file():
+            logger.debug("mirror_note: source missing, skipping %s", note_rel)
+            return None
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)  # copy2 preserves mtime (useful for dashboards)
         logger.info("Emergency mirror: %s -> %s", note_rel, dest.relative_to(export_root()))
-        return str(dest.relative_to(export_root()))
+        return dest.relative_to(export_root()).as_posix()
     except Exception as e:
         logger.error(f"Emergency mirror failed for {note_rel}: {e}", exc_info=True)
         return None
+
+
+def _write_export(note_rel: str, content: str) -> Optional[Path]:
+    """Write ``content`` at the sanitized ``note_rel`` under the export root.
+
+    Returns the destination path, or None for an unsafe path or a failed
+    write (always logged). Never raises.
+    """
+    note_rel = note_rel.replace("\\", "/")
+    if note_rel.startswith("/") or note_rel.startswith("..") or "//" in note_rel:
+        logger.warning("Refusing unsafe export path: %s", note_rel)
+        return None
+    parts = [p for p in Path(note_rel).parts if p not in ("", ".")]
+    safe_parts = [_guard_component(p, f"item{i}") for i, p in enumerate(parts)]
+    dest = export_root().joinpath(*safe_parts)
+    try:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(content, encoding="utf-8")
+        return dest
+    except Exception as e:
+        logger.error(f"Emergency export write failed for {note_rel}: {e}", exc_info=True)
+        return None
+
+
+def mirror_content(note_rel: str, content: str) -> Optional[str]:
+    """Mirror a just-written note from memory (not by re-reading the vault).
+
+    Re-reading from the rclone FUSE mount right after the write can fail with
+    EIO while the file is still uploading; the caller already holds the text.
+    Returns the export-relative path, or None on failure (always logged).
+    """
+    dest = _write_export(note_rel, content)
+    if dest is None:
+        return None
+    logger.info("Emergency mirror: %s", dest.relative_to(export_root()).as_posix())
+    return dest.relative_to(export_root()).as_posix()
+
+
+def save_fallback(note_rel: str, content: str) -> Optional[str]:
+    """Write a note straight into the export root when the vault write failed.
+
+    Used when /data/vault is unusable (e.g. a dead rclone FUSE mount raising
+    "Transport endpoint is not connected"), so the summary is never lost.
+    Returns the export-relative path, or None on failure (always logged).
+    """
+    dest = _write_export(note_rel, content)
+    if dest is None:
+        return None
+    logger.critical("Vault write failed — note saved ONLY in emergency export: %s", dest)
+    return dest.relative_to(export_root()).as_posix()
 
 
 def export_all() -> dict:

@@ -97,7 +97,6 @@ from storage.dashboard import write_dashboard
 from storage.emergency_export import (
     export_all,
     export_root,
-    mirror_note,
     note_write_lag,
     scan_hazardous_notes,
 )
@@ -1868,7 +1867,6 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
         if not note_path:
             await status.edit_text("❌ Could not write to Obsidian vault.")
             return
-        await asyncio.to_thread(mirror_note, note_path)  # v1.12 safety net
         if fingerprint:
             await arecord_processed(fingerprint, "book", source, note_path)
         clear_progress(pkey)
@@ -1966,9 +1964,8 @@ async def analyze_and_save(
     if not note_path:
         await update.message.reply_text("❌ Could not write to Obsidian vault.")
         raise OSError("Could not write to vault")
-    # v1.12 safety net: mirror the note into the persistent agent-data volume so
-    # a broken rclone/mount chain can never lose it.
-    await asyncio.to_thread(mirror_note, note_path)
+    # v1.12 safety net: write_note_to_vault() mirrors every note into the
+    # persistent agent-data volume, so a broken rclone/mount chain can't lose it.
 
     if fingerprint:
         await arecord_processed(fingerprint, source_type, source, note_path)

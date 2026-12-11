@@ -10,3 +10,10 @@ TelegramAgent/bot/ObsidianVault/
 # Local-only files (never commit)
 hetzner.txt
 tg_alert.json
+
+# Secret backups left on servers (.env copies) and manual config snapshots
+.env
+.env.*
+!.env.example
+*.old-manual
+
