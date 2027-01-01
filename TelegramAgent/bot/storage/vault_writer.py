@@ -136,7 +136,9 @@ def _sanitize_component(value: str, fallback: str) -> str:
     """Strip path separators and unsafe chars; never allow '..' or '/'."""
     cleaned = _TRAVERSAL.sub("", value)
     cleaned = _SAFE_CHARS.sub("", cleaned).strip()
-    return cleaned or fallback
+    if not cleaned.strip(". "):  # ".?." would become ".." once "?" is removed
+        return fallback
+    return cleaned
 
 
 def _normalize_categories(note: Dict[str, Any]) -> List[str]:

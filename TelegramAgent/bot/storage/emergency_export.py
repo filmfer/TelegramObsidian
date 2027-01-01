@@ -46,7 +46,9 @@ def _guard_component(value: str, fallback: str) -> str:
     """Strip path separators/unsafe chars; never allow '..' or '/' (mirror of vault_writer)."""
     cleaned = _TRAVERSAL.sub("", value)
     cleaned = _SAFE_CHARS.sub("", cleaned).strip()
-    return cleaned or fallback
+    if not cleaned.strip(". "):  # ".?." would become ".." once "?" is removed
+        return fallback
+    return cleaned
 
 
 def mirror_note(note_rel: str) -> Optional[str]:

@@ -83,6 +83,7 @@ from llm.provider import (
     usable_providers,
     validate_and_autoswitch,
 )
+from log_redaction import install as redact_logs, redact
 from llm.book_summarizer import BOOK_MAX_WAIT, summarize_chapter
 from model_menu import (
     model_choice_callback,
@@ -144,6 +145,7 @@ try:
 except ValueError:
     MODEL_REFRESH_HOURS = 24.0
 
+redact_logs()  # before any log line: keys must never reach bot.log
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -1033,7 +1035,7 @@ async def text_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id, exc_info=True,
         )
         if not getattr(e, "handled", False):
-            await status.fail(f"❌ Could not create the note: {e}")
+            await status.fail(f"❌ Could not create the note: {redact(e)}")
         # Fall through to cleanup below (terminal failure — keep queue cleared).
     # Terminal outcome (True, "duplicate", or unrecoverable error) → clear the queue.
     # Items are kept ONLY on timeout (handled in the branch above).
@@ -1084,7 +1086,7 @@ async def voice_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
             chat_id, exc_info=True,
         )
         if not getattr(e, "handled", False):
-            await status.fail(f"❌ Could not create the note: {e}")
+            await status.fail(f"❌ Could not create the note: {redact(e)}")
         # Fall through to cleanup below (terminal failure — keep queue cleared).
     # Terminal outcome (True, "duplicate", or unrecoverable error) → clear the queue.
     # Items are kept ONLY on timeout (handled in the branch above).
@@ -1370,7 +1372,7 @@ async def _voice_research_job(update, context, media, status):
         try:
             transcript = await transcribe_audio(local_path)
         except TranscriptionError as e:
-            await status.fail(f"Transcription failed: {e}")
+            await status.fail(f"Transcription failed: {redact(e)}")
             return
 
     preview = transcript[:300] + ("…" if len(transcript) > 300 else "")
@@ -1399,7 +1401,7 @@ async def research_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _offer_model_switch(update, context)
     except Exception as e:
         logger.error(f"Research command failed: {e}")
-        await status.fail(f"Research failed: {e}")
+        await status.fail(f"Research failed: {redact(e)}")
 
 
 async def _research_topic(update, context, topic, status):
@@ -1627,7 +1629,7 @@ async def _video_job(update, context, video, status):
                 progress_cb=status.update,
             )
         except TranscriptionError as e:
-            await status.fail(f"Transcription failed: {e}")
+            await status.fail(f"Transcription failed: {redact(e)}")
             return
 
     detail = derive_detail_level(caption) if caption else context.user_data.get("detail_level", "detailed")
@@ -2455,7 +2457,7 @@ def _download_error_text(what: str, err: Exception) -> str:
         )
     return (
         f"❌ Could not download the {what} from Telegram.\n"
-        f"Real error: {err}\n"
+        f"Real error: {redact(err)}\n"
         "It may be a temporary network issue — try again in a moment."
     )
 
@@ -2565,7 +2567,7 @@ async def _handwritten_job(update, context, paths, status, fingerprint, force):
         text = await transcribe_handwritten(paths)
     except Exception as e:
         logger.error(f"Handwritten transcription failed: {e}")
-        await status.fail(f"Handwritten transcription failed: {e}")
+        await status.fail(f"Handwritten transcription failed: {redact(e)}")
         return
     if not text:
         await status.fail("Could not read the handwriting. Ensure the photo is well lit.")

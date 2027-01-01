@@ -112,9 +112,11 @@ diagnose() {
     | tail -30 | sed 's/^/    /'
 
   hdr "7. Google Drive reachable directly (bypasses FUSE)"
-  if timeout 30 rclone lsd "$REMOTE": --max-depth 1 >/tmp/_lsd 2>&1; then
-    ok "rclone API access OK"; sed 's/^/    /' /tmp/_lsd | head -25
-  else bad "rclone API access failed:"; tail -5 /tmp/_lsd | sed 's/^/    /'; fi
+  lsd_out="$(mktemp)"
+  if timeout 30 rclone lsd "$REMOTE": --max-depth 1 >"$lsd_out" 2>&1; then
+    ok "rclone API access OK"; sed 's/^/    /' "$lsd_out" | head -25
+  else bad "rclone API access failed:"; tail -5 "$lsd_out" | sed 's/^/    /'; fi
+  rm -f "$lsd_out"
   timeout 30 rclone about "$REMOTE": 2>/dev/null | sed 's/^/    /'
 
   hdr "8. rclone VFS write cache (files not yet uploaded)"

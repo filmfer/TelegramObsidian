@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import patch
 from types import SimpleNamespace
 from typing import Optional
 
@@ -226,7 +227,36 @@ def test_emergency_export_and_triage():
           and "timeout \"$T\" sh -c" in triage)
 
 
+def test_log_redaction_and_dots():
+    import io
+    import logging
+    import log_redaction
+    from storage import emergency_export, vault_writer
+
+    log_redaction.install()
+    buf = io.StringIO()
+    lg = logging.getLogger("redaction-test")
+    lg.propagate = False
+    lg.addHandler(logging.StreamHandler(buf))
+    with patch.dict(os.environ, {"GEMINI_API_KEY": "fake-secret-value-123"}):
+        try:
+            raise RuntimeError("POST https://x/y?key=fake-secret-value-123 failed")
+        except RuntimeError as e:
+            lg.error("call failed: %s", e, exc_info=True)
+        lg.warning("token %s", "fake-secret-value-123")
+    out = buf.getvalue()
+    check("API key never reaches logs (message or traceback)",
+          "fake-secret" not in out and "Traceback" in out and "***" in out)
+    for mod, fn in ((vault_writer, "_sanitize_component"), (emergency_export, "_guard_component")):
+        check(f"dot-only component rejected ({mod.__name__})",
+              all(getattr(mod, fn)(v, "safe") == "safe" for v in (".?.", "..", ".", ". .")))
+    import llm.provider as prov
+    with patch.object(prov, "_save_config", lambda cfg: False):
+        check("paid call refused when it cannot be counted", prov._count_paid_call() is False)
+
+
 def main():
+    test_log_redaction_and_dots()
     test_allowlist()
     test_config_path()
     test_no_overwrite()

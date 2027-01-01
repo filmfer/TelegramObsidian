@@ -93,14 +93,17 @@ def _load_config() -> Dict[str, Any]:
         return {}
 
 
-def _save_config(cfg: Dict[str, Any]) -> None:
+def _save_config(cfg: Dict[str, Any]) -> bool:
+    """Write atomically, so a full disk can't truncate the file. True on success."""
+    tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
     try:
         CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        CONFIG_PATH.write_text(
-            json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8"
-        )
-    except Exception as e:  # pragma: no cover
+        tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, CONFIG_PATH)
+        return True
+    except Exception as e:
         logger.error(f"Could not persist config: {e}")
+        return False
 
 
 def get_current_model() -> str:
@@ -155,14 +158,14 @@ def get_paid_usage_today() -> Tuple[int, int]:
     return used, paid_daily_limit()
 
 
-def _increment_paid_usage() -> int:
+def _count_paid_call() -> bool:
+    """Record one automatic paid call. False (don't call) if it can't be saved."""
     today = _utc_today()
     cfg = _load_config()
     usage = cfg.get("paid_usage") or {}
     count = (int(usage.get("count", 0)) if usage.get("date") == today else 0) + 1
     cfg["paid_usage"] = {"date": today, "count": count}
-    _save_config(cfg)
-    return count
+    return _save_config(cfg)
 
 
 def _is_paid_fallback(model: str, first_choice: str) -> bool:
@@ -529,8 +532,8 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
             for attempt in (1, 2):
                 if not _paid_fallback_allowed(model, first_choice):
                     break  # the retry would exceed the daily limit
-                if _is_paid_fallback(model, first_choice):
-                    _increment_paid_usage()
+                if _is_paid_fallback(model, first_choice) and not _count_paid_call():
+                    break  # uncounted paid calls would defeat the limit
                 try:
                     resp, usage_dict = await litellm_acompletion(
                         model=model, system=system_prompt, user=user_content,
