@@ -17,3 +17,6 @@ tg_alert.json
 !.env.example
 *.old-manual
 
+
+# macOS AppleDouble metadata (exFAT drives)
+._*
