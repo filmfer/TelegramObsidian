@@ -26,6 +26,7 @@ import httpx
 from llm.errors import ClassifiedError, ErrorKind, classify_error, estimate_tokens
 from llm.free_pool import AUTO_MODEL, context_of, free_pool, is_free
 from llm.health import HEALTH
+from llm.model_registry import free_models, is_vision
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,7 @@ CONFIG_PATH = Path(os.getenv("AGENT_CONFIG_PATH", str(_BOT_DIR / "data" / "confi
 _LEGACY_CONFIG_PATH = _BOT_DIR / "config.json"  # read-only fallback for one-time migration
 
 # LLM_MODEL: a litellm model id, or "auto" (free pool first, see llm/free_pool.py).
-DEFAULT_MODEL = os.getenv("LLM_MODEL", "gemini/gemini-flash-latest")
+DEFAULT_MODEL = os.getenv("LLM_MODEL", "gemini/gemini-4-hydrogen")
 # LLM_FALLBACKS: models you explicitly want tried right after LLM_MODEL (e.g. a
 # paid model). The free pool is appended automatically — no need to list it.
 DEFAULT_FALLBACKS = [
@@ -50,6 +51,9 @@ _FREE_HINTS = ("flash", "mini", "small", "free", "nitro", "8b")
 CATALOG_TTL_SECONDS = 24 * 3600
 _MIN_OUTPUT_TOKENS = 256
 _SAFETY_TOKENS = 64  # slack between estimated and real token counts
+THINKING_HEADROOM = 8192
+THINKING_MAX_OUTPUT_TOKENS = 65536
+_paid_skip_logged: set = set()
 
 
 class AllProvidersFailedError(Exception):
@@ -119,6 +123,70 @@ def set_current_model(model: str) -> None:
 
 def get_catalog() -> Dict[str, List[str]]:
     return _load_config().get("models_catalog", {})
+
+
+def get_refresh_snapshot() -> Optional[Dict[str, Any]]:
+    snap = _load_config().get("model_refresh_snapshot")
+    return snap if isinstance(snap, dict) else None
+
+
+def set_refresh_snapshot(snapshot: Dict[str, Any]) -> None:
+    cfg = _load_config()
+    cfg["model_refresh_snapshot"] = snapshot
+    _save_config(cfg)
+
+
+def paid_daily_limit() -> int:
+    try:
+        return max(0, int(os.getenv("LLM_PAID_DAILY_LIMIT", "0")))
+    except ValueError:
+        return 0
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def get_paid_usage_today() -> Tuple[int, int]:
+    """Return ``(used_today, daily_limit)`` for automatic paid fallbacks."""
+    today = _utc_today()
+    usage = _load_config().get("paid_usage") or {}
+    used = int(usage.get("count", 0)) if usage.get("date") == today else 0
+    return used, paid_daily_limit()
+
+
+def _increment_paid_usage() -> int:
+    today = _utc_today()
+    cfg = _load_config()
+    usage = cfg.get("paid_usage") or {}
+    count = (int(usage.get("count", 0)) if usage.get("date") == today else 0) + 1
+    cfg["paid_usage"] = {"date": today, "count": count}
+    _save_config(cfg)
+    return count
+
+
+def _is_paid_fallback(model: str, first_choice: str) -> bool:
+    """True when ``model`` is non-free and used as an automatic fallback."""
+    if is_free(model):
+        return False
+    return first_choice == AUTO_MODEL or model != first_choice
+
+
+def _paid_fallback_allowed(model: str, first_choice: str) -> bool:
+    """Check whether an automatic paid fallback is within the UTC daily limit."""
+    if not _is_paid_fallback(model, first_choice):
+        return True
+    used, limit = get_paid_usage_today()
+    if used < limit:
+        return True
+    key = (_utc_today(), model)
+    if key not in _paid_skip_logged:
+        _paid_skip_logged.add(key)
+        logger.info(
+            "Skipping automatic paid fallback '%s' (daily limit %d/%d reached)",
+            model, used, limit,
+        )
+    return False
 
 
 # ------------------------------------------------------------ discovery ----
@@ -285,8 +353,8 @@ def pick_replacement(catalog: Dict[str, List[str]], dead_model: str) -> Optional
 
 async def validate_and_autoswitch() -> Optional[str]:
     """
-    Refresh catalog; if the current model disappeared, auto-switch.
-    Returns a human-readable report (None = nothing changed).
+    Refresh catalog; if the current model disappeared, report and suggest
+    a replacement without overwriting the user's chosen model.
     """
     catalog = await list_available_models()
     if not catalog:
@@ -306,12 +374,11 @@ async def validate_and_autoswitch() -> Optional[str]:
             f"was found among your providers."
         )
 
-    set_current_model(replacement)
     free_tag = " (free tier)" if _free_score(replacement) > 0 else ""
     return (
-        f"⚠️ Model *{current}* is no longer available.\n"
-        f"✅ Auto-switched to *{replacement}*{free_tag}.\n"
-        f"Use /models to pick a different one."
+        f"⚠️ Model *{current}* is no longer available in the catalog.\n"
+        f"💡 Suggested replacement: *{replacement}*{free_tag}.\n"
+        f"Your current choice was kept; use /models to switch."
     )
 
 
@@ -336,10 +403,32 @@ def candidate_models() -> List[str]:
     return ready or out  # provider-agnostic configs (custom base_url) stay usable
 
 
+def probe_candidates() -> List[str]:
+    """Candidates safe to probe automatically: never a paid fallback."""
+    first_choice = get_current_model()
+    return [m for m in candidate_models()
+            if not _is_paid_fallback(m, first_choice)
+            and HEALTH.usable(m, _provider_from_model(m))]
+
+
+def usable_providers() -> List[str]:
+    """Providers with a key that has not been rejected."""
+    return [p for p in ("gemini", "groq", "zai", "openrouter", "ollama")
+            if _provider_ready(p) and p not in HEALTH.auth_failed]
+
+
 def _request_limit(model: str) -> Optional[int]:
     """Max request tokens (input + output) for a model: learned ceiling ∧ context."""
     limits = [x for x in (HEALTH.max_request(model), context_of(model, get_models_info())) if x]
     return min(limits) if limits else None
+
+
+def _is_thinking_model(model: str) -> bool:
+    """True for Gemini 3/4 models: their output cap also covers thinking tokens."""
+    if _provider_from_model(model) != "gemini":
+        return False
+    name = model.split("/", 1)[-1].lower()
+    return name.startswith(("gemini-3", "gemini-4")) or name == "gemini-helium"
 
 
 def _fit_max_tokens(model: str, input_tokens: int, max_tokens: int) -> Optional[int]:
@@ -347,18 +436,22 @@ def _fit_max_tokens(model: str, input_tokens: int, max_tokens: int) -> Optional[
     limit = _request_limit(model)
     if limit is None:
         return max_tokens
-    room = limit - input_tokens - _SAFETY_TOKENS
+    headroom = THINKING_HEADROOM if _is_thinking_model(model) else 0
+    room = limit - input_tokens - _SAFETY_TOKENS - headroom
     floor = min(max_tokens, max(_MIN_OUTPUT_TOKENS, max_tokens // 3))
     return min(max_tokens, room) if room >= floor else None
 
 
 def plan_chain(input_tokens: int, max_tokens: int) -> Dict[str, Any]:
     """Split candidates into ready / cooling / blocked-by-size for one request."""
+    first_choice = get_current_model()
     ready: List[Tuple[str, int]] = []
     cooling: Dict[str, float] = {}
     size_blocked: List[str] = []
     for m in candidate_models():
         if not HEALTH.usable(m, _provider_from_model(m)):
+            continue
+        if not _paid_fallback_allowed(m, first_choice):
             continue
         fitted = _fit_max_tokens(m, input_tokens, max_tokens)
         if fitted is None:
@@ -379,7 +472,13 @@ async def _maybe_refresh_catalog() -> None:
     """Refresh the model catalog at most every CATALOG_TTL_SECONDS (never raises)."""
     last = _load_config().get("last_model_check")
     try:
-        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() if last else None
+        if last:
+            dt = datetime.fromisoformat(last)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - dt).total_seconds()
+        else:
+            age = None
     except ValueError:
         age = None
     if age is not None and age < CATALOG_TTL_SECONDS:
@@ -423,8 +522,15 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
         plan = plan_chain(input_tokens, max_tokens)
         too_large = too_large or bool(plan["size_blocked"])
         for model, fitted in plan["ready"]:
+            if not _paid_fallback_allowed(model, first_choice):
+                continue
             provider = _provider_from_model(model)
+            headroom = THINKING_HEADROOM if _is_thinking_model(model) else 0
             for attempt in (1, 2):
+                if not _paid_fallback_allowed(model, first_choice):
+                    break  # the retry would exceed the daily limit
+                if _is_paid_fallback(model, first_choice):
+                    _increment_paid_usage()
                 try:
                     resp, usage_dict = await litellm_acompletion(
                         model=model, system=system_prompt, user=user_content,
@@ -438,7 +544,7 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
                     if err.kind is ErrorKind.TRANSIENT and attempt == 1:
                         await asyncio.sleep(2)
                         continue  # one quick retry on the same model
-                    HEALTH.record_failure(model, provider, err, input_tokens + fitted)
+                    HEALTH.record_failure(model, provider, err, input_tokens + fitted + headroom)
                     too_large = too_large or err.kind is ErrorKind.TOO_LARGE
                     attempts.append({"model": model, "kind": err.kind.value, "error": err.message[:200]})
                     log = logger.error if err.kind in (ErrorKind.AUTH, ErrorKind.UNKNOWN) else logger.warning
@@ -498,23 +604,43 @@ async def probe_models(models: List[str], timeout: float = 25) -> List[Dict[str,
     return list(await asyncio.gather(*(one(m) for m in models)))
 
 
+def _build_completion_kwargs(
+    model: str,
+    messages: List[Dict[str, Any]],
+    max_tokens: int,
+    temperature: float,
+    timeout: int,
+) -> Dict[str, Any]:
+    """Build litellm.acompletion kwargs for both text and vision calls."""
+    kwargs: Dict[str, Any] = {
+        "model": _litellm_model_id(model),
+        "messages": messages,
+        "num_retries": 0,
+        "timeout": timeout,
+    }
+    if _is_thinking_model(model):
+        kwargs["max_tokens"] = min(max_tokens + THINKING_HEADROOM, THINKING_MAX_OUTPUT_TOKENS)
+        kwargs["thinkingConfig"] = {"thinkingLevel": "low"}
+    else:
+        kwargs["temperature"] = temperature
+        kwargs["max_tokens"] = max_tokens
+    return kwargs
+
+
 async def litellm_acompletion(
     model: str, system: str, user: str, max_tokens: int
 ):
     """Single litellm async completion. Imported lazily to speed startup."""
     import litellm
 
-    response = await litellm.acompletion(
-        model=_litellm_model_id(model),
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        temperature=0.4,
-        max_tokens=max_tokens,
-        num_retries=0,
-        timeout=120,
+    messages = [
+        {"role": "system", "content": system},
+        {"role": "user", "content": user},
+    ]
+    kwargs = _build_completion_kwargs(
+        model, messages, max_tokens=max_tokens, temperature=0.4, timeout=120
     )
+    response = await litellm.acompletion(**kwargs)
     content = (response.choices[0].message.content or "").strip()
     usage = getattr(response, "usage", None)
     usage_dict = None
@@ -548,8 +674,8 @@ def default_vision_model() -> str:
 
 
 def vision_fallback_chain() -> List[str]:
-    """Ordered vision models: VISION_MODEL override first, then FREE tiers,
-    then the user's paid Gemini (vision-capable) as the last automatic fallback.
+    """Ordered vision models: VISION_MODEL override first, then FREE tiers
+    (including free Gemini vision models from the registry).
     Only providers with credentials are included.
     """
     chain: List[str] = []
@@ -559,9 +685,10 @@ def vision_fallback_chain() -> List[str]:
     for prefix, model in _VISION_BY_PROVIDER:
         if _provider_ready(prefix) and model not in chain:
             chain.append(model)
-    # user's paid Gemini — vision-capable, used only after the free tiers fail
-    if _provider_ready("gemini") and "gemini/gemini-2.0-flash" not in chain:
-        chain.append("gemini/gemini-2.0-flash")
+    if _provider_ready("gemini"):
+        for model in free_models():
+            if _provider_from_model(model) == "gemini" and is_vision(model) and model not in chain:
+                chain.append(model)
     return chain or [default_vision_model()]
 
 
@@ -574,8 +701,8 @@ async def chat_vision(
     """Vision completion: text + one or more base64 data-URI images via litellm.
 
     Tries every model in ``vision_fallback_chain()`` (VISION_MODEL override →
-    free tiers → user's paid Gemini). The caller's active TEXT model is never
-    touched — vision calls are stateless. Returns ``(text, {"model": ...})``
+    free tiers → free Gemini vision models). The caller's active TEXT model is
+    never touched — vision calls are stateless. Returns ``(text, {"model": ...})``
     on success, ``None`` when every candidate failed. Callers fall back to OCR.
     """
     import litellm
@@ -585,20 +712,17 @@ async def chat_vision(
     for uri in image_data_uris:
         content.append({"type": "image_url", "image_url": {"url": uri}})
 
+    messages = [
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": content},
+    ]
     last_error: Optional[Exception] = None
     for model in chain:
         try:
-            response = await litellm.acompletion(
-                model=_litellm_model_id(model),
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": content},
-                ],
-                temperature=0.2,
-                max_tokens=max_tokens,
-                num_retries=0,
-                timeout=180,
+            kwargs = _build_completion_kwargs(
+                model, messages, max_tokens=max_tokens, temperature=0.2, timeout=180
             )
+            response = await litellm.acompletion(**kwargs)
             text = (response.choices[0].message.content or "").strip()
             if not text:
                 logger.warning("Vision model '%s' returned empty content", model)

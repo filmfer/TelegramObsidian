@@ -162,7 +162,7 @@ fix() {
   if probe "$HOST_PATH" && mountpoint -q "$HOST_PATH"; then ok "host mount healthy"
   else bad "host mount still broken — see: journalctl -u $UNIT -n 50"; exit 1; fi
   t="$HOST_PATH/.triage_write_$$"
-  timeout "$T" sh -c "echo ok > '$t' && rm -f '$t'" && ok "host write test OK" || bad "host write test FAILED"
+  timeout "$T" sh -c 'echo ok > "$1" && rm -f "$1"' _ "$t" && ok "host write test OK" || bad "host write test FAILED"
 
   hdr "Recreate container (fresh bind mount + re-reads .env)"
   (cd "$COMPOSE_DIR" && docker compose up -d --force-recreate)

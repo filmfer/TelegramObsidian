@@ -27,8 +27,10 @@ from llm.provider import (
     get_catalog,
     get_current_model,
     get_models_info,
+    get_paid_usage_today,
     list_available_models,
     plan_chain,
+    probe_candidates,
     probe_models,
     set_current_model,
 )
@@ -61,6 +63,8 @@ def overview_text(catalog: Dict[str, List[str]]) -> str:
     ]
     if HEALTH.last_ok:
         lines.append(f"✅ Last answer from: {HEALTH.last_ok}")
+    used, limit = get_paid_usage_today()
+    lines.append(f"💳 Paid fallbacks today: {used}/{limit}")
 
     prov = []
     for p in PROVIDERS:
@@ -183,8 +187,7 @@ async def model_tools_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         )
         return
 
-    targets = [m for m in candidate_models()
-               if HEALTH.usable(m, _provider_from_model(m))][:_TEST_COUNT]
+    targets = probe_candidates()[:_TEST_COUNT]
     await query.edit_message_text(f"🧪 Testing {len(targets)} models…")
     results = await probe_models(targets)
     lines = ["🧪 Chain test (tiny prompt):"]

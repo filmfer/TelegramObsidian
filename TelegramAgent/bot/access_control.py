@@ -11,6 +11,12 @@ Configuration (.env):
   TELEGRAM_CHAT_ID        the owner chat — always included in the allowlist
   ALLOW_ANY_USER=true     explicit opt-out (public bot); otherwise an empty
                           allowlist refuses to start (fail closed).
+
+Authorization rules:
+  - ``ALLOW_ANY_USER=true`` allows all updates even when ids are configured.
+  - Updates with ``effective_user is None`` are rejected.
+  - Otherwise ``effective_user.id`` must be in the allowlist (listing a group
+    id never admits its members).
 """
 from __future__ import annotations
 
@@ -62,17 +68,15 @@ def require_allowlist(allowed: FrozenSet[int]) -> None:
 
 
 def is_authorized(update: object, allowed: FrozenSet[int]) -> bool:
-    """True if the update's sender (or chat) is in the allowlist; empty allowlist = open."""
-    if not allowed:
+    """True if the update's sender is authorized; empty allowlist or ALLOW_ANY_USER=true = open."""
+    if allow_any_user() or not allowed:
         return True
     if not isinstance(update, Update):
         return False
     user = update.effective_user
-    chat = update.effective_chat
-    return bool(
-        (user is not None and user.id in allowed)
-        or (chat is not None and chat.id in allowed)
-    )
+    # A private chat's id equals the user's id, so TELEGRAM_CHAT_ID still works
+    # for the owner; a listed group id never admits that group's members.
+    return user is not None and user.id in allowed
 
 
 _rejected_logged: Set[int] = set()

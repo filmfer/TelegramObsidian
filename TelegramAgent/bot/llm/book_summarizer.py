@@ -24,7 +24,9 @@ def _env_int(name: str, default: int) -> int:
 
 
 # ~12k chars ≈ 3.4k tokens: with 1.8k output it fits Groq's ~6k tokens/min free tier.
-BOOK_CHUNK_CHARS = _env_int("BOOK_CHUNK_CHARS", 12000)
+MIN_BOOK_CHUNK_CHARS = 1000
+_raw_chunk_chars = _env_int("BOOK_CHUNK_CHARS", 12000)
+BOOK_CHUNK_CHARS = max(MIN_BOOK_CHUNK_CHARS, _raw_chunk_chars) if _raw_chunk_chars > 0 else 12000
 BOOK_CHAPTER_MAX_TOKENS = _env_int("BOOK_CHAPTER_MAX_TOKENS", 1800)
 BOOK_MAX_WAIT = float(_env_int("BOOK_MAX_WAIT_SECONDS", 180))
 MAX_SPLIT_DEPTH = 3
@@ -66,7 +68,8 @@ async def summarize_chunk(prompt: str, text: str, max_tokens: int = BOOK_CHAPTER
 async def summarize_chapter(make_prompt: Callable[[int, int], str], text: str,
                             chunk_chars: int = BOOK_CHUNK_CHARS) -> str:
     """Summarise a whole chapter; ``make_prompt(part, parts)`` builds each part's prompt."""
-    parts = split_into_chunks(text, max_chars=chunk_chars) or [text]
+    safe_chars = max(MIN_BOOK_CHUNK_CHARS, chunk_chars) if chunk_chars > 0 else BOOK_CHUNK_CHARS
+    parts = split_into_chunks(text, max_chars=safe_chars) or [text]
     if len(parts) == 1:
         return await summarize_chunk(make_prompt(1, 1), parts[0])
     outs = []

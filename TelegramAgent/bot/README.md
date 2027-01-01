@@ -263,7 +263,7 @@ cd TelegramAgent/bot && docker compose up -d --build
   (private/reserved IP ranges blocked, DNS-resolved)
 - Path-traversal sanitization on every vault write and category name
 - `defusedxml` for untrusted XML (e-books, emails)
-- **Sender allowlist** — every update from an id outside `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USERS` is dropped silently; the bot refuses to start without one (unless `ALLOW_ANY_USER=true`)
+- **Sender allowlist** — every update from an id outside `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USERS` is dropped silently (checked by sender id, so listing a group does not admit its members); the bot refuses to start without one (unless `ALLOW_ANY_USER=true`, which overrides the allowlist even when ids are configured)
 - Generic error replies to the user; exception details only in `logs/bot.log`
 - Per-user cooldown + Telegram `AIORateLimiter`
 - Non-root container user, no inbound ports (outbound polling only)
@@ -276,8 +276,10 @@ cd TelegramAgent/bot && docker compose up -d --build
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | **required** |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OLLAMA_HOST` | — | LLM providers (at least one) |
-| `LLM_MODEL` | `gemini/gemini-flash-latest` | first-choice model (litellm format), or `auto` = best free model first |
+| `LLM_MODEL` | `gemini/gemini-4-hydrogen` | first-choice model (litellm format), or `auto` = best free model first |
 | `LLM_FALLBACKS` | — | optional models tried right after `LLM_MODEL`; the free pool is appended automatically |
+| `LLM_PAID_DAILY_LIMIT` | `0` | max automatic calls per UTC day to paid/non-free fallbacks (`0` = never automatic; explicit first choice is never counted) |
+| `MODEL_REFRESH_HOURS` | `24` | daily model catalog refresh & probe interval in hours (`0` disables) |
 | `LLM_FREE_MODELS` | — | pin your own free-pool order (tried first within the pool) |
 | `LLM_FREE_POOL_MAX` | `10` | max free models tried per request |
 | `LLM_INTERACTIVE_MAX_WAIT` | `60` | seconds a note waits for a per-minute rate limit to reset |

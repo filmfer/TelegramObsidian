@@ -19,6 +19,7 @@ import tempfile
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -38,16 +39,17 @@ def check(name, cond):
     print(f"{PASS if cond else FAIL} {name}")
 
 
-def _update(user_id: int, chat_id: int) -> Update:
+def _update(user_id: Optional[int], chat_id: int, chat_type: str = "private") -> Update:
     """Minimal real Update whose effective_user/effective_chat resolve via a message."""
     from datetime import datetime, timezone
     from telegram import Message
 
+    user = User(id=user_id, first_name="t", is_bot=False) if user_id is not None else None
     msg = Message(
         message_id=1,
         date=datetime.now(timezone.utc),
-        chat=Chat(id=chat_id, type="private"),
-        from_user=User(id=user_id, first_name="t", is_bot=False),
+        chat=Chat(id=chat_id, type=chat_type),
+        from_user=user,
         text="hi",
     )
     return Update(update_id=1, message=msg)
@@ -76,10 +78,19 @@ def test_allowlist():
     finally:
         os.environ.pop("ALLOW_ANY_USER", None)
 
-    allowed = frozenset({42})
+    allowed = frozenset({42, -100999})
     check("owner user authorized", ac.is_authorized(_update(42, 42), allowed))
     check("stranger rejected", not ac.is_authorized(_update(7, 7), allowed))
+    check("group chat id does not admit unknown user",
+          not ac.is_authorized(_update(7, -100999, chat_type="group"), allowed))
+    check("effective_user None rejected", not ac.is_authorized(_update(None, 42), allowed))
     check("non-Update object rejected", not ac.is_authorized(object(), allowed))
+    os.environ["ALLOW_ANY_USER"] = "true"
+    try:
+        check("ALLOW_ANY_USER=true overrides configured ids",
+              ac.is_authorized(_update(7, 7), allowed))
+    finally:
+        os.environ.pop("ALLOW_ANY_USER", None)
 
     guard = ac.make_guard(allowed)
     asyncio.run(guard(_update(42, 42), None))  # must not raise
@@ -185,12 +196,43 @@ def test_cooldown_prune_and_errors():
           replies and all("LEAK" not in r for r in replies))
 
 
+def test_emergency_export_and_triage():
+    import storage.emergency_export as ee
+
+    with tempfile.TemporaryDirectory() as td:
+        old = os.environ.get("EMERGENCY_EXPORT_DIR")
+        os.environ["EMERGENCY_EXPORT_DIR"] = td
+        try:
+            p1 = ee.save_fallback("cat/Note.md", "first")
+            p2 = ee.save_fallback("cat/Note.md", "second")
+            check("save_fallback does not overwrite existing note", p1 and p2 and p1 != p2)
+            check("save_fallback uses -2 suffix", bool(p2) and p2.endswith("-2.md"))
+            check("save_fallback preserves first note",
+                  (Path(td) / p1).read_text(encoding="utf-8") == "first")
+
+            m1 = ee.mirror_content("cat/Mirror.md", "v1")
+            m2 = ee.mirror_content("cat/Mirror.md", "v2")
+            check("mirror_content overwrite semantics unchanged",
+                  m1 == m2 and (Path(td) / m1).read_text(encoding="utf-8") == "v2")
+        finally:
+            if old is None:
+                os.environ.pop("EMERGENCY_EXPORT_DIR", None)
+            else:
+                os.environ["EMERGENCY_EXPORT_DIR"] = old
+
+    triage = (Path(__file__).resolve().parent.parent / "scripts" / "triage_vault.sh").read_text(encoding="utf-8")
+    check("triage_vault.sh passes host write test path as positional arg",
+          'sh -c \'echo ok > "$1" && rm -f "$1"\' _ "$t"' in triage
+          and "timeout \"$T\" sh -c" in triage)
+
+
 def main():
     test_allowlist()
     test_config_path()
     test_no_overwrite()
     test_detail_level()
     test_cooldown_prune_and_errors()
+    test_emergency_export_and_triage()
     print(f"\n{sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
     return 0 if all(ok for _, ok in results) else 1
 

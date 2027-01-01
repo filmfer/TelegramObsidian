@@ -24,16 +24,18 @@ os.environ.update({
     "BOOK_PROGRESS_DIR": str(_TMP / "book_progress"),
     "OBSIDIAN_VAULT_PATH": str(_TMP / "vault"),
     "GROQ_API_KEY": "x", "GEMINI_API_KEY": "x", "ZAI_API_KEY": "x",
-    "LLM_MODEL": "gemini/gemini-flash-latest",
+    "LLM_MODEL": "gemini/gemini-4-hydrogen",
     "LLM_FALLBACKS": "",
+    "LLM_PAID_DAILY_LIMIT": "0",
 })
 for k in ("OPENROUTER_API_KEY", "OLLAMA_HOST", "LLM_FREE_MODELS", "ZHIPU_API_KEY"):
     os.environ.pop(k, None)
 
 import llm.provider as prov  # noqa: E402
 from llm.errors import ErrorKind, classify_error  # noqa: E402
-from llm.free_pool import free_pool  # noqa: E402
+from llm.free_pool import free_pool, is_free  # noqa: E402
 from llm.health import HEALTH, ModelHealth  # noqa: E402
+from llm.model_registry import context_for, is_vision, load_registry  # noqa: E402
 
 PASS, FAIL = "✅", "❌"
 results = []
@@ -121,28 +123,81 @@ def test_health():
 
 
 # ------------------------------------------------------------ free pool ---
+def test_registry():
+    reg = load_registry()
+    check("packaged registry has gemini-4-hydrogen in free",
+          "gemini/gemini-4-hydrogen" in reg["free"])
+    check("packaged registry has gemini-4-neon in paid",
+          "gemini/gemini-4-neon" in reg["paid"])
+    check("gemini-4 context is 1048576", context_for("gemini/gemini-4-hydrogen") == 1048576)
+    check("gemini-4-hydrogen is vision", is_vision("gemini/gemini-4-hydrogen"))
+    check("gemini-3.5-flash-lite is not vision", not is_vision("gemini/gemini-3.5-flash-lite"))
+
+    with tempfile.TemporaryDirectory() as td:
+        ov = Path(td) / "models.yaml"
+        ov.write_text("free:\n  - id: groq/custom-free\n    ctx: 999\npaid:\n  - gemini/gemini-4-hydrogen\n",
+                      encoding="utf-8")
+        reg2 = load_registry(override_path=ov)
+        check("override replaces packaged registry", reg2["free"] == ["groq/custom-free"])
+        check("paid listing overrides free", not is_free("gemini/gemini-4-hydrogen"))
+
+        ov.write_text(":::bad: [yaml", encoding="utf-8")
+        reg3 = load_registry(override_path=ov)
+        check("malformed override falls back to packaged",
+              "gemini/gemini-4-hydrogen" in reg3["free"])
+        load_registry(override_path=Path(td) / "missing.yaml")
+        check("missing override falls back to packaged", is_free("gemini/gemini-4-hydrogen"))
+
+
 def test_free_pool():
+    load_registry()
+    check("gemini-4-hydrogen is free", is_free("gemini/gemini-4-hydrogen"))
+    check("gemini-helium is free", is_free("gemini/gemini-helium"))
+    check("gemini-4-neon (paid) is not free", not is_free("gemini/gemini-4-neon"))
+    check("gemini-flash-latest alias is not free", not is_free("gemini/gemini-flash-latest"))
+    check("unknown gemini model is not free", not is_free("gemini/gemini-99-flash"))
+
     catalog = {
-        "groq": ["groq/llama-3.3-70b-versatile", "groq/whisper-large-v3", "groq/llama-3.1-8b-instant"],
-        "gemini": ["gemini/gemini-flash-latest", "gemini/gemini-pro-latest",
-                   "gemini/gemini-2.5-flash-image"],
+        "groq": [
+            "groq/llama-3.3-70b-versatile",
+            "groq/llama-3.1-8b-instant",
+            "groq/openai/gpt-oss-120b",
+            "groq/openai/gpt-oss-20b",
+            "groq/whisper-large-v3",
+        ],
+        "gemini": [
+            "gemini/gemini-3.8-flash",
+            "gemini/gemini-helium",
+            "gemini/gemini-4-hydrogen",
+            "gemini/gemini-4-neon",
+            "gemini/gemini-flash-latest",
+            "gemini/gemini-2.5-flash-image",
+        ],
         "openrouter": [f"openrouter/m{i}:free" for i in range(6)] + ["openrouter/paid"],
     }
     info = {f"openrouter/m{i}:free": {"ctx": (i + 1) * 1000} for i in range(6)}
     pool = free_pool(catalog, info, limit=50)
     check("whisper excluded", "groq/whisper-large-v3" not in pool)
-    check("gemini pro / image excluded", not any(("pro" in m or "image" in m) for m in pool if m.startswith("gemini")))
-    check("retired curated groq model dropped (not in live catalog)", "groq/openai/gpt-oss-120b" not in pool)
+    check("gemini paid/latest/image excluded",
+          all(m not in pool for m in ("gemini/gemini-4-neon", "gemini/gemini-flash-latest",
+                                      "gemini/gemini-2.5-flash-image")))
     check("zai curated kept (no catalog)", "zai/glm-4.5-flash" in pool)
     orr = [m for m in pool if m.startswith("openrouter/")]
     check("openrouter capped to 4 largest-context :free",
           orr == ["openrouter/m5:free", "openrouter/m4:free", "openrouter/m3:free", "openrouter/m2:free"])
-    check("groq ranked before gemini before openrouter",
-          pool.index("groq/llama-3.3-70b-versatile") < pool.index("gemini/gemini-flash-latest")
-          < pool.index("openrouter/m5:free"))
+
+    # Interleaving within small limit: every available provider gets at least 1 entry
+    top4 = free_pool(catalog, info, limit=4)
+    provs4 = {m.split("/")[0] for m in top4}
+    check("interleaving: limit=4 includes groq, zai, gemini, openrouter",
+          provs4 == {"groq", "zai", "gemini", "openrouter"})
+
+    gem_in_pool = [m for m in pool if m.startswith("gemini/")]
+    check("gemini order follows registry (hydrogen first)",
+          gem_in_pool[:3] == ["gemini/gemini-4-hydrogen", "gemini/gemini-helium", "gemini/gemini-3.8-flash"])
     check("70b ranked before 8b", pool.index("groq/llama-3.3-70b-versatile") < pool.index("groq/llama-3.1-8b-instant"))
-    with patch.dict(os.environ, {"LLM_FREE_MODELS": "gemini/gemini-flash-latest"}):
-        check("LLM_FREE_MODELS pinned first", free_pool(catalog, info)[0] == "gemini/gemini-flash-latest")
+    with patch.dict(os.environ, {"LLM_FREE_MODELS": "gemini/gemini-4-hydrogen"}):
+        check("LLM_FREE_MODELS pinned first", free_pool(catalog, info)[0] == "gemini/gemini-4-hydrogen")
 
 
 # ----------------------------------------------------------------- chat ---
@@ -167,10 +222,10 @@ def _setup_catalog():
     HEALTH.clock = __import__("time").monotonic
     prov._set_catalog(
         {"groq": ["groq/llama-3.3-70b-versatile", "groq/llama-3.1-8b-instant"],
-         "gemini": ["gemini/gemini-flash-latest"]},
+         "gemini": ["gemini/gemini-4-hydrogen", "gemini/gemini-helium"]},
         {"groq/llama-3.3-70b-versatile": {"ctx": 131072}},
     )
-    prov.set_current_model("gemini/gemini-flash-latest")
+    prov.set_current_model("gemini/gemini-4-hydrogen")
 
 
 async def _noop_refresh():
@@ -185,18 +240,18 @@ def test_chat():
     with patch.object(prov, "_maybe_refresh_catalog", _noop_refresh):
         # a) first choice rate-limited → next model answers, choice not overwritten
         _setup_catalog()
-        fake = FakeLLM({"gemini/gemini-flash-latest": [GEM_RPM]})
+        fake = FakeLLM({"gemini/gemini-4-hydrogen": [GEM_RPM]})
         with patch.object(prov, "litellm_acompletion", fake):
             text, meta = run(prov.chat("sys", "hello", max_tokens=1000))
-        check("fallback answers after 429", meta["model"] != "gemini/gemini-flash-latest" and meta["fallback"])
-        check("user's first choice NOT overwritten", prov.get_current_model() == "gemini/gemini-flash-latest")
-        check("rate-limited model cooling ~41s", 30 < HEALTH.cooldown_left("gemini/gemini-flash-latest") <= 41)
+        check("fallback answers after 429", meta["model"] != "gemini/gemini-4-hydrogen" and meta["fallback"])
+        check("user's first choice NOT overwritten", prov.get_current_model() == "gemini/gemini-4-hydrogen")
+        check("rate-limited model cooling ~41s", 30 < HEALTH.cooldown_left("gemini/gemini-4-hydrogen") <= 41)
 
         # b) next call skips the cooling model entirely
         fake = FakeLLM({})
         with patch.object(prov, "litellm_acompletion", fake):
             run(prov.chat("sys", "hello", max_tokens=1000))
-        check("cooling model skipped on next call", all(m != "gemini/gemini-flash-latest" for m, _ in fake.calls))
+        check("cooling model skipped on next call", all(m != "gemini/gemini-4-hydrogen" for m, _ in fake.calls))
 
         # c) Groq 413 → ceiling learned → later request gets a shrunken max_tokens
         _setup_catalog()
@@ -248,11 +303,11 @@ def test_chat():
 
         # g) transient error → one retry on the same model
         _setup_catalog()
-        fake = FakeLLM({"gemini/gemini-flash-latest": [Timeout("timed out"), "second try"]})
+        fake = FakeLLM({"gemini/gemini-4-hydrogen": [Timeout("timed out"), "second try"]})
         with patch.object(prov, "litellm_acompletion", fake), patch("asyncio.sleep", fake_sleep):
             text, meta = run(prov.chat("sys", "hi", max_tokens=500))
         check("transient error retried on same model", text == "second try"
-              and meta["model"] == "gemini/gemini-flash-latest")
+              and meta["model"] == "gemini/gemini-4-hydrogen")
 
         # h) auth failure → whole provider skipped afterwards
         _setup_catalog()
@@ -271,8 +326,169 @@ def test_chat():
         with patch.object(prov, "litellm_acompletion", fake):
             _t, meta = run(prov.chat("sys", "hi", max_tokens=500))
         check("auto mode starts with best free model (groq 70b)", meta["model"] == "groq/llama-3.3-70b-versatile")
-        prov.set_current_model("gemini/gemini-flash-latest")
+        prov.set_current_model("gemini/gemini-4-hydrogen")
         HEALTH.clock = __import__("time").monotonic
+
+
+def test_paid_guard():
+    with patch.object(prov, "_maybe_refresh_catalog", _noop_refresh):
+        _setup_catalog()
+        prov.set_current_model("groq/llama-3.3-70b-versatile")
+        cfg = prov._load_config()
+        cfg.pop("paid_usage", None)
+        prov._save_config(cfg)
+        prov._paid_skip_logged.clear()
+
+        with patch.object(prov, "DEFAULT_FALLBACKS", ["gemini/gemini-4-neon"]):
+            # limit=0 -> paid fallback skipped
+            fake = FakeLLM({"groq/llama-3.3-70b-versatile": [GEM_RPM]})
+            with patch.dict(os.environ, {"LLM_PAID_DAILY_LIMIT": "0"}), \
+                    patch.object(prov, "litellm_acompletion", fake):
+                _t, meta = run(prov.chat("sys", "hi", max_tokens=500))
+            check("paid fallback skipped when LLM_PAID_DAILY_LIMIT=0",
+                  all(m != "gemini/gemini-4-neon" for m, _ in fake.calls))
+
+            # limit=1 -> 1st call allowed & counted, 2nd call skipped
+            prov._paid_skip_logged.clear()
+            HEALTH.reset()
+            fake = FakeLLM({"groq/llama-3.3-70b-versatile": [GEM_RPM, GEM_RPM]})
+            with patch.dict(os.environ, {"LLM_PAID_DAILY_LIMIT": "1"}), \
+                    patch.object(prov, "litellm_acompletion", fake):
+                _t, meta1 = run(prov.chat("sys", "hi", max_tokens=500))
+                HEALTH.cooldown_until.clear()
+                _t, meta2 = run(prov.chat("sys", "hi", max_tokens=500))
+            neon_calls = [m for m, _ in fake.calls if m == "gemini/gemini-4-neon"]
+            check("paid fallback allowed once then blocked at limit=1",
+                  len(neon_calls) == 1 and meta1["model"] == "gemini/gemini-4-neon"
+                  and meta2["model"] != "gemini/gemini-4-neon")
+            with patch.dict(os.environ, {"LLM_PAID_DAILY_LIMIT": "1"}):
+                used, limit = prov.get_paid_usage_today()
+            check("paid usage counted (used/limit == 1/1)", used == 1 and limit == 1)
+            import json as _json
+            on_disk = _json.loads(prov.CONFIG_PATH.read_text(encoding="utf-8"))
+            usage = on_disk.get("paid_usage") or {}
+            check("paid usage persisted in config.json (temp dir) keyed by UTC date",
+                  prov.CONFIG_PATH.parent == _TMP and usage.get("count") == 1
+                  and usage.get("date") == prov._utc_today())
+
+            # a transient retry is a second paid call: blocked at limit=1
+            prov._save_config({**prov._load_config(), "paid_usage": {}})
+            HEALTH.reset()
+            fake = FakeLLM({"groq/llama-3.3-70b-versatile": [GEM_RPM],
+                            "gemini/gemini-4-neon": [Timeout("timed out"), "late"]})
+
+            async def no_sleep(_s):
+                return None
+
+            with patch.dict(os.environ, {"LLM_PAID_DAILY_LIMIT": "1"}), \
+                    patch.object(prov, "litellm_acompletion", fake), patch("asyncio.sleep", no_sleep):
+                run(prov.chat("sys", "hi", max_tokens=500))
+            check("paid retry does not exceed the daily limit",
+                  sum(m == "gemini/gemini-4-neon" for m, _ in fake.calls) == 1)
+            check("automatic probes never include paid fallbacks",
+                  "gemini/gemini-4-neon" in prov.candidate_models()
+                  and "gemini/gemini-4-neon" not in prov.probe_candidates())
+            prov._save_config({**prov._load_config(),
+                               "paid_usage": {"date": prov._utc_today(), "count": 1}})
+
+        # explicit first choice paid model is always allowed and not counted
+        prov.set_current_model("gemini/gemini-4-neon")
+        fake = FakeLLM({})
+        with patch.dict(os.environ, {"LLM_PAID_DAILY_LIMIT": "0"}), \
+                patch.object(prov, "litellm_acompletion", fake):
+            _t, meta = run(prov.chat("sys", "hi", max_tokens=500))
+        used_after, _ = prov.get_paid_usage_today()
+        check("explicit first-choice paid model allowed and not counted",
+              meta["model"] == "gemini/gemini-4-neon" and used_after == 1)
+        prov.set_current_model("gemini/gemini-4-hydrogen")
+
+
+def test_thinking_and_vision():
+    import json as _json
+    import httpx
+
+    # kwargs helper checks
+    kw_think = prov._build_completion_kwargs(
+        "gemini/gemini-4-hydrogen", [{"role": "user", "content": "hi"}], 5, 0.4, 120
+    )
+    check("thinking model omits temperature", "temperature" not in kw_think)
+    check("thinking model sets thinkingConfig low",
+          kw_think.get("thinkingConfig") == {"thinkingLevel": "low"})
+    check("thinking model adds 8192 headroom", kw_think.get("max_tokens") == 5 + 8192)
+    kw_cap = prov._build_completion_kwargs(
+        "gemini/gemini-helium", [{"role": "user", "content": "hi"}], 64000, 0.4, 120
+    )
+    check("thinking headroom capped at 65536", kw_cap.get("max_tokens") == 65536)
+
+    # size planning accounts for headroom
+    with patch.object(prov, "_request_limit", return_value=10000):
+        check("size planning subtracts 8192 headroom",
+              prov._fit_max_tokens("gemini/gemini-4-hydrogen", 1500, 1000) is None)
+        check("size planning fits when room >= floor + headroom",
+              prov._fit_max_tokens("gemini/gemini-4-hydrogen", 500, 1000) is not None)
+
+    # Proof test: mock HTTP layer (httpx.AsyncClient.send) and call litellm_acompletion
+    captured = []
+
+    async def fake_send(self, request, **kwargs):
+        captured.append(_json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"parts": [{"text": "OK"}]}, "finishReason": "STOP"}]},
+            request=request,
+        )
+
+    async def fake_post(self, url, *args, **kwargs):
+        body = kwargs.get("json")
+        if body is None and kwargs.get("data") is not None:
+            body = _json.loads(kwargs["data"])
+        captured.append(body or {})
+        return httpx.Response(
+            200,
+            json={"candidates": [{"content": {"role": "model", "parts": [{"text": "OK"}]},
+                                  "finishReason": "STOP"}],
+                  "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 1,
+                                    "totalTokenCount": 4}},
+            request=httpx.Request("POST", str(url)),
+        )
+
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    resp = None
+    try:
+        # Both litellm's handler and raw httpx are stubbed: no socket is ever opened.
+        with patch.object(AsyncHTTPHandler, "post", fake_post), \
+                patch.object(httpx.AsyncClient, "send", fake_send):
+            resp, _ = run(prov.litellm_acompletion(
+                "gemini/gemini-4-hydrogen", "Reply OK", "ping", max_tokens=5))
+    except Exception as e:  # report as a failed check, not a crash
+        print(f"   proof call raised: {type(e).__name__}: {e}")
+    check("HTTP proof: litellm_acompletion returned OK", resp == "OK" and len(captured) == 1)
+    gen = (captured[0].get("generationConfig") or {}) if captured else {}
+    tc = gen.get("thinkingConfig") or {}
+    check("HTTP proof: generationConfig.thinkingConfig.thinkingLevel == 'low'",
+          tc.get("thinkingLevel") == "low")
+    check("HTTP proof: no thinkingBudget in generationConfig.thinkingConfig",
+          "thinkingBudget" not in tc)
+    check("HTTP proof: temperature omitted", "temperature" not in gen)
+    check("HTTP proof: maxOutputTokens includes headroom (8197)",
+          (gen.get("maxOutputTokens") or gen.get("max_output_tokens")) == 5 + 8192)
+
+    # Vision fallback chain (Task F)
+    with patch.dict(os.environ, {"VISION_MODEL": ""}):
+        vchain = prov.vision_fallback_chain()
+    check("vision_fallback_chain excludes retired gemini-2.0-flash",
+          "gemini/gemini-2.0-flash" not in vchain)
+    check("vision_fallback_chain includes registry free vision gemini models",
+          all(m in vchain for m in ("gemini/gemini-4-hydrogen", "gemini/gemini-helium", "gemini/gemini-3.8-flash")))
+
+    # Naive last_model_check (Task H1)
+    cfg = prov._load_config()
+    cfg["last_model_check"] = "2020-01-01T00:00:00"
+    prov._save_config(cfg)
+    with patch.object(prov, "list_available_models", _noop_refresh):
+        run(prov._maybe_refresh_catalog())
+    check("naive last_model_check handled without TypeError", True)
 
 
 # --------------------------------------------------------- book helpers ---
@@ -296,6 +512,12 @@ def test_book_summarizer():
         out = run(bs.summarize_chapter(mk, ("word " * 400 + "\n\n") * 15, chunk_chars=4000))
         check("long chapter summarized in parts (no truncation)",
               len(prompts) > 1 and all(n == len(prompts) for _, n in prompts) and "#### Part 1/" in out)
+
+    from parsers.book_parser import split_into_chunks
+    chunks_zero = split_into_chunks("a" * 2500, max_chars=0)
+    check("split_into_chunks(max_chars=0) terminates safely", len(chunks_zero) >= 1)
+    chunks_tiny = split_into_chunks("a" * 50, max_chars=1)
+    check("split_into_chunks(max_chars=1) advances and terminates", len(chunks_tiny) == 50)
 
     from storage.book_progress import clear_progress, load_progress, progress_key, save_progress
     key = progress_key("", "Book", 123)
@@ -367,12 +589,13 @@ def test_model_menu():
     import model_menu as mm
 
     _setup_catalog()
-    HEALTH.record_failure("gemini/gemini-flash-latest", "gemini", classify_error(GEM_RPM), 100)
+    HEALTH.record_failure("gemini/gemini-4-hydrogen", "gemini", classify_error(GEM_RPM), 100)
     HEALTH.record_failure("groq/llama-3.1-8b-instant", "groq",
                           classify_error(ApiErr("model has been decommissioned", 400)), 100)
     catalog = prov.get_catalog()
     text = mm.overview_text(catalog)
-    check("overview shows first choice", "First choice: gemini/gemini-flash-latest" in text)
+    check("overview shows first choice", "First choice: gemini/gemini-4-hydrogen" in text)
+    check("overview shows paid fallback usage", "Paid fallbacks today:" in text)
     check("overview shows cooling model + reason", "Cooling down" in text and "rate_limit" in text)
     check("overview shows dead model", "Unavailable this session: groq/llama-3.1-8b-instant" in text)
     check("overview lists provider status", "✅ groq" in text and "⚪ openrouter (no key)" in text)
@@ -384,7 +607,7 @@ def test_model_menu():
     check("keyboard: Auto + Test/Reset rows first",
           rows[0][0].callback_data == "swm:auto"
           and [b.callback_data for b in rows[1]] == ["mdl:test", "mdl:reset"])
-    check("keyboard: current model listed first with ✅", rows[2][0].text.startswith("✅ gemini/gemini-flash-latest"))
+    check("keyboard: current model listed first with ✅", rows[2][0].text.startswith("✅ gemini/gemini-4-hydrogen"))
     check("keyboard: callback data ≤ 64 bytes", all(len(b.callback_data) <= 64 for r in rows for b in r))
 
     edits = []
@@ -411,7 +634,7 @@ def test_model_menu():
     with patch.object(mm, "probe_models", fake_probe):
         run(mm.model_tools_callback(SimpleNamespace(callback_query=query), ctx))
     check("Test chain reports per-model result", "Chain test" in edits[-1] and "[rate_limit]" in edits[-1])
-    prov.set_current_model("gemini/gemini-flash-latest")
+    prov.set_current_model("gemini/gemini-4-hydrogen")
 
     import bot
     src = Path(bot.__file__).read_text(encoding="utf-8")
@@ -422,8 +645,11 @@ def test_model_menu():
 def main():
     test_classify()
     test_health()
+    test_registry()
     test_free_pool()
     test_chat()
+    test_paid_guard()
+    test_thinking_and_vision()
     test_book_summarizer()
     test_book_resume()
     test_model_menu()

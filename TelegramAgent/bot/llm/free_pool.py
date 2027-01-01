@@ -2,38 +2,30 @@
 
 Sources, merged and de-duplicated:
   1. LLM_FREE_MODELS (env, comma-separated) — explicit order, always first
-  2. curated defaults below — dropped when the live catalog for that provider
-     is known and no longer lists them (avoids calls to retired models)
+  2. curated defaults from the YAML registry — dropped when the live catalog
+     for that provider is known and no longer lists them
   3. the live catalog (/models discovery): every Groq chat model (free tier),
-     OpenRouter ``:free`` models, Gemini *flash* models, Z.AI *flash*, Ollama
+     OpenRouter ``:free`` models, Gemini models listed in registry ``free``,
+     Z.AI *flash*, Ollama
 
-Ranking: provider reliability first, then a rough capability hint from the
-name, then context size. Pure functions — no I/O, no provider imports.
+Ranking: provider reliability + capability within each provider, then
+round-robin interleaving across providers so every available provider gets at
+least one entry within ``limit`` before any provider takes remaining slots.
+Pure functions — no provider imports.
 """
 from __future__ import annotations
 
 import os
 from typing import Dict, Iterable, List, Optional
 
-AUTO_MODEL = "auto"  # /models "🆓 Auto": free pool first, no fixed primary
-
-DEFAULT_FREE_MODELS = (
-    "groq/llama-3.3-70b-versatile",
-    "groq/openai/gpt-oss-120b",
-    "zai/glm-4.5-flash",
-    "zai/glm-4-flash",
-    "gemini/gemini-flash-latest",
-    "gemini/gemini-flash-lite-latest",
-    "groq/openai/gpt-oss-20b",
-    "groq/llama-3.1-8b-instant",
-    "openrouter/meta-llama/llama-3.3-70b-instruct:free",
+from llm.model_registry import (
+    context_for,
+    free_models,
+    is_listed_free,
+    is_listed_paid,
 )
 
-# Approximate context windows (tokens) for models the catalog may not describe.
-KNOWN_CONTEXT = {
-    "zai/glm-4-flash": 128_000,
-    "zai/glm-4.5-flash": 128_000,
-}
+AUTO_MODEL = "auto"  # /models "🆓 Auto": free pool first, no fixed primary
 
 # Higher = tried first. Groq/Z.AI: fast + generous free tiers; OpenRouter
 # :free is capped per day without credits; local Ollama is slow on CPU.
@@ -44,7 +36,6 @@ PROVIDER_PRIORITY = {"groq": 40, "zai": 35, "gemini": 30, "openrouter": 20, "oll
 OPENROUTER_FREE_MAX = 4
 
 _GROQ_NON_CHAT = ("whisper", "guard", "tts", "playai", "orpheus", "distil", "compound", "allam")
-_GEMINI_NON_TEXT = ("image", "tts", "audio", "live", "embedding", "vision", "robotics", "computer-use")
 
 _QUALITY_HINTS = (
     ("235b", 13), ("120b", 12), ("405b", 12), ("70b", 10), ("72b", 10),
@@ -59,18 +50,24 @@ def provider_of(model: str) -> str:
 
 
 def is_free(model: str) -> bool:
-    """True for models served on a zero-cost tier."""
-    low = model.lower()
+    """True for models served on a zero-cost tier.
+
+    An explicit ``paid`` registry entry always wins. Gemini models are free
+    only when explicitly listed in the registry ``free`` section.
+    """
+    if is_listed_paid(model):
+        return False
     p = provider_of(model)
+    if p == "gemini":
+        return is_listed_free(model)
+    low = model.lower()
     if p in ("groq", "ollama"):
         return not any(x in low for x in _GROQ_NON_CHAT)
     if p == "openrouter":
         return low.endswith(":free")
     if p == "zai":
         return "flash" in low
-    if p == "gemini":
-        return "flash" in low and not any(x in low for x in _GEMINI_NON_TEXT)
-    return False
+    return is_listed_free(model)
 
 
 def quality(model: str) -> int:
@@ -92,9 +89,11 @@ def free_pool(catalog: Dict[str, List[str]], info: Dict[str, dict],
             limit = 10
 
     explicit = _env_list("LLM_FREE_MODELS")
+    reg_free = free_models()
+    reg_order = {m: i for i, m in enumerate(reg_free)}
 
     curated = [
-        m for m in DEFAULT_FREE_MODELS
+        m for m in reg_free
         if provider_of(m) not in catalog or m in catalog[provider_of(m)]
     ]
     live: List[str] = []
@@ -105,21 +104,40 @@ def free_pool(catalog: Dict[str, List[str]], info: Dict[str, dict],
             free = free[:OPENROUTER_FREE_MAX]
         live.extend(free)
 
-    ranked = sorted(
-        _dedup(curated + live),
-        key=lambda m: (
-            -PROVIDER_PRIORITY.get(provider_of(m), 0),
-            -quality(m),
-            -(context_of(m, info) or 0),
-            m,
-        ),
+    by_provider: Dict[str, List[str]] = {}
+    for m in _dedup(curated + live):
+        by_provider.setdefault(provider_of(m), []).append(m)
+
+    for prov, models in by_provider.items():
+        if prov == "gemini":
+            models.sort(key=lambda m: (reg_order.get(m, 10_000), m))
+        else:
+            models.sort(key=lambda m: (-quality(m), -(context_of(m, info) or 0), m))
+
+    ordered_providers = sorted(
+        by_provider,
+        key=lambda p: (-PROVIDER_PRIORITY.get(p, 0), p),
     )
-    return _dedup(explicit + ranked)[:limit]
+
+    interleaved: List[str] = []
+    idx = 0
+    while True:
+        added = False
+        for prov in ordered_providers:
+            models = by_provider[prov]
+            if idx < len(models):
+                interleaved.append(models[idx])
+                added = True
+        if not added:
+            break
+        idx += 1
+
+    return _dedup(explicit + interleaved)[:limit]
 
 
 def context_of(model: str, info: Dict[str, dict]) -> Optional[int]:
     ctx = info.get(model, {}).get("ctx")
-    return int(ctx) if ctx else KNOWN_CONTEXT.get(model)
+    return int(ctx) if ctx else context_for(model)
 
 
 def _dedup(items: Iterable[str]) -> List[str]:

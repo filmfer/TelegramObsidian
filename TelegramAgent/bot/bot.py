@@ -66,11 +66,21 @@ from llm.analyzer import (
     analyze_content,
 )
 from llm.provider import chat
+from llm.free_pool import AUTO_MODEL
+from llm.model_refresh import run_model_refresh
+from llm.model_registry import free_models, paid_models
 from llm.provider import (
     AllProvidersFailedError,
     ProviderRateLimitError,
+    _provider_from_model,
     get_current_model,
+    get_refresh_snapshot,
+    list_available_models,
+    probe_candidates,
+    probe_models,
     set_current_model,
+    set_refresh_snapshot,
+    usable_providers,
     validate_and_autoswitch,
 )
 from llm.book_summarizer import BOOK_MAX_WAIT, summarize_chapter
@@ -129,6 +139,10 @@ from disk_health import (
 )
 
 DISK_JOB_HOURS = 6  # proactive re-check interval
+try:
+    MODEL_REFRESH_HOURS = max(0.0, float(os.getenv("MODEL_REFRESH_HOURS", "24")))
+except ValueError:
+    MODEL_REFRESH_HOURS = 24.0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -2100,9 +2114,29 @@ async def dashboard_refresh_job(context: ContextTypes.DEFAULT_TYPE):
         logger.warning(f"Dashboard refresh failed: {e}")
 
 
+async def model_refresh_job(context: ContextTypes.DEFAULT_TYPE):
+    """Daily model catalog refresh + top-4 probe; notifies only on relevant changes."""
+    async def _notify(text: str) -> None:
+        if TELEGRAM_CHAT_ID:
+            await context.bot.send_message(chat_id=int(TELEGRAM_CHAT_ID), text=text)
+
+    await run_model_refresh(
+        refresh_catalog=list_available_models,
+        probe=probe_models,
+        get_current=get_current_model,
+        get_candidates=probe_candidates,
+        get_usable_providers=usable_providers,
+        provider_of=_provider_from_model,
+        load_snapshot=get_refresh_snapshot,
+        save_snapshot=set_refresh_snapshot,
+        notify=_notify,
+        registry_models=lambda: free_models() + paid_models(),
+        auto_model=AUTO_MODEL,
+    )
+
+
 async def post_init(application: Application):
-    """Startup tasks: schedule the disk job only. Model checks never run
-    proactively — they happen on /models (user request) or when quota runs out."""
+    """Startup tasks: schedule disk checks, dashboard refresh, and daily model refresh."""
     if application.job_queue:
         application.job_queue.run_repeating(
             disk_check_job,
@@ -2117,6 +2151,13 @@ async def post_init(application: Application):
             first=90,
             name="dashboard_refresh",
         )
+        if MODEL_REFRESH_HOURS > 0:
+            application.job_queue.run_repeating(
+                model_refresh_job,
+                interval=MODEL_REFRESH_HOURS * 3600,
+                first=120,
+                name="model_refresh",
+            )
 
     # Initial disk check (sends an alert immediately if already low).
     await _maybe_send_disk_alert(application.bot)
