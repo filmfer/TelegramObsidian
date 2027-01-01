@@ -269,6 +269,8 @@ def split_into_chunks(text: str, max_chars: int = 24000) -> List[str]:
     chapter boundaries. Chapter starts are recorded so the map step can be
     section-aware.
     """
+    if max_chars <= 0:
+        max_chars = 1000
     if len(text) <= max_chars:
         return [text] if text else []
 
@@ -287,6 +289,8 @@ def split_into_chunks(text: str, max_chars: int = 24000) -> List[str]:
                 best = text.rfind("\n\n", start + max_chars // 2, end)
             if best > start:
                 end = best
+        if end <= start:
+            end = min(start + max_chars, n)
         chunks.append(text[start:end].strip())
         start = end
 

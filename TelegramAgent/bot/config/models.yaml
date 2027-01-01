@@ -1,0 +1,32 @@
+# Model registry for free-tier and paid LLM models.
+# Override in production by placing a custom file at data/models.yaml.
+
+free:
+  - id: gemini/gemini-4-hydrogen
+    ctx: 1048576
+    vision: true
+  - id: gemini/gemini-helium
+    ctx: 1048576
+    vision: true
+  - id: gemini/gemini-3.8-flash
+    ctx: 1048576
+    vision: true
+  - id: gemini/gemini-3.5-flash-lite
+    ctx: 1048576
+  - id: groq/llama-3.3-70b-versatile
+  - id: groq/openai/gpt-oss-120b
+  - id: zai/glm-4.5-flash
+    ctx: 128000
+  - id: zai/glm-4-flash
+    ctx: 128000
+  - id: groq/openai/gpt-oss-20b
+  - id: groq/llama-3.1-8b-instant
+  - id: openrouter/meta-llama/llama-3.3-70b-instruct:free
+
+paid:
+  - id: gemini/gemini-4-neon
+    ctx: 1048576
+    vision: true
+  - id: gemini/gemini-4-carbon
+    ctx: 1048576
+    vision: true

@@ -46,7 +46,9 @@ def _guard_component(value: str, fallback: str) -> str:
     """Strip path separators/unsafe chars; never allow '..' or '/' (mirror of vault_writer)."""
     cleaned = _TRAVERSAL.sub("", value)
     cleaned = _SAFE_CHARS.sub("", cleaned).strip()
-    return cleaned or fallback
+    if not cleaned.strip(". "):  # ".?." would become ".." once "?" is removed
+        return fallback
+    return cleaned
 
 
 def mirror_note(note_rel: str) -> Optional[str]:
@@ -80,21 +82,35 @@ def mirror_note(note_rel: str) -> Optional[str]:
         return None
 
 
-def _write_export(note_rel: str, content: str) -> Optional[Path]:
-    """Write ``content`` at the sanitized ``note_rel`` under the export root.
-
-    Returns the destination path, or None for an unsafe path or a failed
-    write (always logged). Never raises.
-    """
+def _safe_export_dest(note_rel: str) -> Optional[Path]:
+    """Resolve and sanitize ``note_rel`` under ``export_root()``."""
     note_rel = note_rel.replace("\\", "/")
     if note_rel.startswith("/") or note_rel.startswith("..") or "//" in note_rel:
         logger.warning("Refusing unsafe export path: %s", note_rel)
         return None
     parts = [p for p in Path(note_rel).parts if p not in ("", ".")]
     safe_parts = [_guard_component(p, f"item{i}") for i, p in enumerate(parts)]
-    dest = export_root().joinpath(*safe_parts)
+    return export_root().joinpath(*safe_parts)
+
+
+def _write_export(note_rel: str, content: str, unique: bool = False) -> Optional[Path]:
+    """Write ``content`` at the sanitized ``note_rel`` under the export root.
+
+    When ``unique=True``, avoids overwriting an existing file by appending
+    ``-2``, ``-3``, ... suffixes. Returns the destination path, or None on
+    unsafe path or failed write. Never raises.
+    """
+    dest = _safe_export_dest(note_rel)
+    if dest is None:
+        return None
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)
+        if unique and dest.exists():
+            stem, suffix = dest.stem, dest.suffix
+            idx = 2
+            while dest.with_name(f"{stem}-{idx}{suffix}").exists():
+                idx += 1
+            dest = dest.with_name(f"{stem}-{idx}{suffix}")
         dest.write_text(content, encoding="utf-8")
         return dest
     except Exception as e:
@@ -109,7 +125,7 @@ def mirror_content(note_rel: str, content: str) -> Optional[str]:
     EIO while the file is still uploading; the caller already holds the text.
     Returns the export-relative path, or None on failure (always logged).
     """
-    dest = _write_export(note_rel, content)
+    dest = _write_export(note_rel, content, unique=False)
     if dest is None:
         return None
     logger.info("Emergency mirror: %s", dest.relative_to(export_root()).as_posix())
@@ -121,9 +137,10 @@ def save_fallback(note_rel: str, content: str) -> Optional[str]:
 
     Used when /data/vault is unusable (e.g. a dead rclone FUSE mount raising
     "Transport endpoint is not connected"), so the summary is never lost.
+    Never overwrites an existing fallback note (uses -2, -3 ... suffixes).
     Returns the export-relative path, or None on failure (always logged).
     """
-    dest = _write_export(note_rel, content)
+    dest = _write_export(note_rel, content, unique=True)
     if dest is None:
         return None
     logger.critical("Vault write failed — note saved ONLY in emergency export: %s", dest)
@@ -145,10 +162,17 @@ def export_all() -> dict:
     if not root.is_dir():
         return {"files": 0, "bytes": 0, "errors": [f"vault missing: {root}"]}
 
+    dest_resolved = dest_root.resolve()
     for f in root.rglob("*"):
         # Skip vault-internal directories.
         if any(part in _EXCLUDED_DIRS for part in f.relative_to(root).parts):
             continue
+        # Never re-mirror our own output if the export dir sits inside the vault.
+        try:
+            f.resolve().relative_to(dest_resolved)
+            continue
+        except ValueError:
+            pass
         if not f.is_file():
             continue
         rel = f.relative_to(root)

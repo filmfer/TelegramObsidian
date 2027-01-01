@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 os.environ.setdefault("TELEGRAM_BOT_TOKEN", "test:token")
 os.environ.setdefault("LLM_API_KEY", "test-key")
+os.environ.pop("VISION_MODEL", None)  # the chain test expects no override
 # Vault must live in a temp dir: the default /data/vault is the container
 # bind-mount contract and is read-only/nonexistent on dev machines.
 os.environ["OBSIDIAN_VAULT_PATH"] = tempfile.mkdtemp(prefix="agent_test_vault_")
@@ -35,17 +36,19 @@ def main():
     check("'detailed' NOT treated as /image", not bot._wants_image_analysis("detailed"))
     check("empty caption not detected", not bot._wants_image_analysis(""))
 
-    # 2. vision fallback chain: free tiers first, paid Gemini last
+    # 2. vision fallback chain: free tiers first, then registry free Gemini vision models
     with patch("llm.provider._provider_ready",
                side_effect=lambda p: p in ("zai", "gemini")):
         from llm.provider import vision_fallback_chain
         chain = vision_fallback_chain()
-        check("free tier before paid Gemini",
-              chain.index("zai/glm-4v-flash") < chain.index("gemini/gemini-2.0-flash"))
+        check("retired gemini-2.0-flash not in chain", "gemini/gemini-2.0-flash" not in chain)
+        check("free tier before free Gemini vision models",
+              chain.index("zai/glm-4v-flash") < chain.index("gemini/gemini-4-hydrogen"))
     with patch("llm.provider._provider_ready", side_effect=lambda p: p == "gemini"):
         from llm.provider import vision_fallback_chain as vfc
         check("only-Gemini env still yields a chain",
-              vfc() == ["gemini/gemini-2.0-flash"])
+              vfc() == ["gemini/gemini-4-hydrogen", "gemini/gemini-helium",
+                        "gemini/gemini-3.8-flash"])
 
     # 3. vision_extract chunking for large sets (mock chat_vision)
     calls = []
