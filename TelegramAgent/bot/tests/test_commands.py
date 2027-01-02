@@ -700,12 +700,10 @@ def test_queue_clear_keeps_processing_item():
 
         async def clear_while_busy():
             await started.wait()
-            all_ids = [it["id"] for it in ds.pending_list(CHAT, "voice")]
-            cutoff = max(all_ids)
-            u_clr, r_clr, _ = button("que:clear")
+            u_clr, r_clr, m_clr = button("que:clear")
             await bot.queue_callback(u_clr, ctx())
             clear_replies.extend(r_clr)
-            u_yes, r_yes, _ = button(f"que:yes:{cutoff}")
+            u_yes, r_yes, _ = button(buttons(m_clr[0])[0])
             await bot.queue_callback(u_yes, ctx())
             yes_replies.extend(r_yes)
             kept_during["rows"] = ds.pending_list(CHAT, "voice")
@@ -729,16 +727,58 @@ def test_queue_clear_keeps_processing_item():
     clear_replies, yes_replies, kept_during = run(scenario())
     check("clear confirmation counts only non-busy items",
           "Delete 0 text message(s) and 1 audio(s)" in clear_replies[0])
-    check("que:yes keeps processing item and its staging file and says so",
+    check("que:yes keeps processing item and its staging file",
           len(kept_during["rows"]) == 1
           and kept_during["busy_exists"]
           and not kept_during["idle_exists"]
-          and "Removed 1 item(s)" in yes_replies[0]
-          and "1 is being processed and was kept" in yes_replies[0])
+          and "Removed 1 item(s)" in yes_replies[0])
     check("clear with only busy items does not ask to confirm",
           "already being processed" in kept_during["all_busy_reply"]
           and kept_during["all_busy_markup"] is None
           and not bot._QUEUE_BUSY)
+
+
+def test_queue_clear_deletes_only_what_was_asked():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    busy, idle, second = (ds.pending_add(CHAT, "text", t) for t in ("busy", "idle", "second"))
+
+    def ask():
+        update, _, markups = button("que:clear")
+        run(bot.queue_callback(update, ctx()))
+        return buttons(markups[0])[0]
+
+    def press(data):
+        update, replies, _ = button(data)
+        run(bot.queue_callback(update, ctx()))
+        return replies[0]
+
+    bot._QUEUE_BUSY.add(busy)
+    yes = ask()
+    bot._QUEUE_BUSY.clear()          # its job failed: it is waiting again
+    bot._QUEUE_BUSY.add(second)      # this one is being processed by now
+    reply = press(yes)
+    bot._QUEUE_BUSY.clear()
+    check("clear deletes only the items it asked about, and says what it kept",
+          queue_texts() == ["busy", "second"] and "Removed 1 item(s)" in reply
+          and "1 is being processed and was kept" in reply)
+    yes = ask()
+    bot._QUEUE_CLEAR_ASKED.clear()   # a restart forgets the question
+    check("a clear question from before a restart deletes nothing",
+          "expired" in press(yes) and queue_texts() == ["busy", "second"])
+
+
+def test_busy_items_do_not_expire():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    ids = [ds.pending_add(CHAT, "text", t) for t in ("busy", "idle")]
+    with ds._connect() as conn:
+        conn.execute("UPDATE pending_items SET received_at = '2020-01-01T00:00:00'")
+    bot._QUEUE_BUSY.add(ids[0])
+    bot._queue_count(CHAT, "text")
+    left = queue_texts()
+    bot._QUEUE_BUSY.clear()
+    check("an item being processed never expires", left == ["busy"])
 
 
 def test_queue_unmarks_ids_after_failure_for_retry():
@@ -824,6 +864,27 @@ def test_organize_finishes_pending_moves():
         run(bot.organize_command(fake_update("/organize")[0], ctx()))
     check("/organize retries unfinished moves even with nothing to merge, a preview does not",
           in_preview == 0 and calls == [bot.VAULT_PATH])
+
+
+def test_organize_waits_for_a_running_one():
+    calls = []
+
+    async def scenario():
+        await bot._organize_lock.acquire()
+        update, replies, _ = fake_update("/organize")
+        second = asyncio.create_task(bot.organize_command(update, ctx()))
+        await asyncio.sleep(0.05)
+        before = len(calls)
+        bot._organize_lock.release()
+        await second
+        return before
+
+    with patch.object(bot, "_organize_lock", asyncio.Lock()), \
+            patch.object(bot, "finish_pending_moves", calls.append), \
+            patch.object(bot, "build_merge_plan", lambda *a: []):
+        before = run(scenario())
+    check("a second /organize waits, then retries unfinished moves",
+          before == 0 and calls == [bot.VAULT_PATH])
 
 
 def test_queued_count_reply_uses_real_count():
