@@ -8,12 +8,15 @@
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 from typing import Callable, List
 
 from llm.provider import AllProvidersFailedError, chat
 from parsers.book_parser import split_into_chunks
+
+logger = logging.getLogger(__name__)
 
 
 def _env_int(name: str, default: int) -> int:
@@ -33,6 +36,25 @@ MAX_SPLIT_DEPTH = 3
 MIN_SPLIT_CHARS = 2000
 
 _KEYWORD_LINE = re.compile(r"^\s*KEYWORD:.*$", re.MULTILINE)
+
+# "I'm sorry, but I can't create a summary…" instead of a summary
+_REFUSAL = re.compile(
+    r"^.{0,80}?\bi(?:['’]m|\s+am)?\s+(?:"
+    r"(?:can['’]?t|cannot|can not|won['’]?t|unable to|not able to)\s+(?:\w+\s+){0,2}?"
+    r"(?:create|provide|summari[sz]e|generate|write|produce|help|assist|complete|comply|fulfil)"
+    r"|(?:don['’]?t|do not)\s+(?:have|see)\b)", re.I)
+MAX_REFUSAL_CHARS = 1200  # longer answers contain a real summary
+_RETRY_NOTE = (
+    "\n\nThe complete text to summarize is in the user message. Summarize whatever is there, "
+    "even if it is short or incomplete. Do not ask for more text."
+)
+NO_SUMMARY = "⚠️ The AI could not summarize this section."
+
+
+def is_refusal(text: str) -> bool:
+    """True if the model apologized or declined instead of summarizing."""
+    t = (text or "").strip()
+    return len(t) <= MAX_REFUSAL_CHARS and bool(_REFUSAL.match(t))
 
 
 def strip_keyword_lines(text: str) -> str:
@@ -56,6 +78,12 @@ async def summarize_chunk(prompt: str, text: str, max_tokens: int = BOOK_CHAPTER
     """One LLM summary; auto-halves the input when every model finds it too large."""
     try:
         out, _meta = await chat(prompt, text, max_tokens=max_tokens, max_wait=max_wait)
+        if is_refusal(out):
+            logger.warning("Model declined to summarize a section — retrying once")
+            out, _meta = await chat(prompt + _RETRY_NOTE, text, max_tokens=max_tokens,
+                                    max_wait=max_wait)
+            if is_refusal(out):
+                return NO_SUMMARY
         return strip_keyword_lines(out)
     except AllProvidersFailedError as e:
         if not e.too_large or _depth >= MAX_SPLIT_DEPTH or len(text) < 2 * MIN_SPLIT_CHARS:

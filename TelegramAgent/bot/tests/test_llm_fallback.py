@@ -523,6 +523,46 @@ def test_book_summarizer():
         check("long chapter summarized in parts (no truncation)",
               len(prompts) > 1 and all(n == len(prompts) for _, n in prompts) and "#### Part 1/" in out)
 
+    # A refusal is retried once, then replaced by an honest placeholder
+    refusal = "I’m sorry, but I can’t create a detailed summary of that chapter."
+    for answers, want in (([refusal, "## Overview\nGood"], "## Overview\nGood"),
+                          ([refusal, refusal], bs.NO_SUMMARY)):
+        calls = []
+
+        async def refusing_chat(prompt, text, max_tokens, max_wait):
+            calls.append((prompt, text))
+            return answers[len(calls) - 1], {}
+
+        with patch.object(bs, "chat", refusing_chat):
+            out = run(bs.summarize_chunk("p", "text"))
+        check(f"refusal retried once → {want[:12]!r}",
+              out == want and calls == [("p", "text"), ("p" + bs._RETRY_NOTE, "text")])
+    check("real summaries are not refusals", not any(map(bs.is_refusal, (
+        "**Overview** This chapter says sorry, but I can't is a refusal.",
+        "I cannot stress enough… " + "detail " * 300, "", "Sorry, Wrong Number is a thriller.",
+        "I cannot stress enough how useful this is."))))
+    check("other refusal wordings are recognised", all(map(bs.is_refusal, (
+        "Unfortunately, I am unable to provide a summary.", "I cannot fully summarize this.",
+        "It looks like I don't have the chapter text."))))
+    from parsers.book_parser import _is_toc_page
+    check("a chapter page that mentions many sections is not a contents page",
+          not _is_toc_page("Chapter 1: Start\n" + "\n".join(
+              f"Section {n}: Topic\nline one\nline two\nline three" for n in range(1, 7))))
+
+    # Table of contents is not a chapter; tabs in headings are cleaned
+    import pypdf
+    from types import SimpleNamespace
+    from parsers.book_parser import extract_chapters
+    toc = "Table\tof\tcontents\n" + "\n".join(f"Chapter\t{n}:\tTitle\t{n}" for n in range(1, 7))
+    pages = ["Cover " * 100, "Chapter\t1:\tTitle\t1\n" + toc] + [
+        f"Chapter\t{n}:\tTitle\t{n}\n" + "Body text here. " * 40 for n in range(1, 7)]
+    reader = SimpleNamespace(pages=[SimpleNamespace(extract_text=lambda t=t: t) for t in pages])
+    with patch.object(pypdf, "PdfReader", lambda _p: reader):
+        chs = extract_chapters("book.pdf")
+    check("PDF contents page is not a chapter, titles have no tabs",
+          [c["title"] for c in chs] == ["Front Matter"] + [f"Chapter {n}: Title {n}" for n in range(1, 7)])
+    check("contents page text is kept in the front matter", "Table\tof\tcontents" in chs[0]["text"])
+
     from parsers.book_parser import split_into_chunks
     chunks_zero = split_into_chunks("a" * 2500, max_chars=0)
     check("split_into_chunks(max_chars=0) terminates safely", len(chunks_zero) >= 1)

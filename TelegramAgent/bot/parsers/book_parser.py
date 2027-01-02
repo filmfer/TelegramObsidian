@@ -310,6 +310,14 @@ _CHAPTER_HEADING = re.compile(
 )
 
 
+
+def _is_toc_page(text: str) -> bool:
+    """True if a page mostly lists chapter headings (a table of contents)."""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    headings = sum(1 for ln in lines if _CHAPTER_HEADING.match(ln))
+    return headings >= 3 and headings >= 0.3 * len(lines)
+
+
 def extract_chapters(file_path: str, max_chapters: int = 60) -> List[Dict[str, str]]:
     """
     Return a list of {"title", "text"} chapters for the e-book.
@@ -329,7 +337,9 @@ def extract_chapters(file_path: str, max_chapters: int = 60) -> List[Dict[str, s
         logger.error(f"Chapter extraction failed for {file_path}: {e}")
         chapters = []
 
-    chapters = [c for c in chapters if c.get("text", "").strip()]
+    # PDF headings often contain tabs or repeated spaces between words
+    chapters = [{**c, "title": " ".join((c.get("title") or "").split())}
+                for c in chapters if c.get("text", "").strip()]
     if len(chapters) > max_chapters:
         # Merge overflow chapters into one combined section, preserving order
         merged: List[Dict[str, str]] = chapters[: max_chapters - 1]
@@ -436,6 +446,8 @@ def _pdf_chapters(file_path: str) -> List[Dict[str, str]]:
 
     marks: List[tuple] = []
     for i, text in enumerate(pages):
+        if _is_toc_page(text):  # stays in the preceding section / front matter
+            continue
         for line in text.splitlines()[:4]:
             s = line.strip()
             if s and _CHAPTER_HEADING.match(s) and len(s) < 80:
