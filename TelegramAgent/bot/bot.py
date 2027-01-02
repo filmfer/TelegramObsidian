@@ -26,8 +26,14 @@ from telegram.ext import (
 from access_control import load_allowed_ids, make_guard, require_allowlist
 
 from parsers.document_parser import parse_document
-from parsers.link_parser import parse_link, parse_link_with_meta, download_thumbnail
-from parsers.x_thread import fetch_x_thread, is_x_url
+from parsers.link_parser import parse_link, parse_link_with_meta, parse_link_with_images, download_thumbnail
+from parsers.x_thread import fetch_x_thread_full, is_x_url
+from parsers.social_images import (
+    combine_post_text,
+    dedupe_urls,
+    is_social_url,
+    read_post_images,
+)
 from parsers.book_parser import (
     book_to_markdown,
     clean_book_text,
@@ -66,6 +72,8 @@ from llm.analyzer import (
     analyze_content,
 )
 from llm.provider import chat
+from llm import vault_qa
+from storage import note_index
 from llm.free_pool import AUTO_MODEL
 from llm.model_refresh import run_model_refresh
 from llm.model_registry import free_models, paid_models
@@ -144,6 +152,12 @@ try:
     MODEL_REFRESH_HOURS = max(0.0, float(os.getenv("MODEL_REFRESH_HOURS", "24")))
 except ValueError:
     MODEL_REFRESH_HOURS = 24.0
+
+try:
+    NOTE_INDEX_MINUTES = max(0.0, float(os.getenv("NOTE_INDEX_MINUTES", "30")))
+except ValueError:
+    NOTE_INDEX_MINUTES = 30.0
+ASK_MEMORY = vault_qa.AskMemory(50)  # /ask-family answers, for follow-up replies
 
 redact_logs()  # before any log line: keys must never reach bot.log
 logging.basicConfig(
@@ -269,6 +283,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "        immediately (same behaviour for both)\n"
         "/queue — see what's waiting\n"
         "/research <topic> — deep web research, cited sources\n"
+        "/ask <question> — ask your notes (optional #Folder first); reply to an answer to follow up\n"
+        "/find <words> — search your notes (no AI)\n"
+        "/tools <need> — tools/apps/links saved in your notes\n"
+        "/colors <style> — palettes, fonts and design ideas from your notes\n"
         "Detail levels: /summarize /detailed /precise /raw /book /handwritten\n"
         "(handwritten = transcribe handwritten notes, pt-PT; /learn first to train)\n"
         "LLM models: /models\n"
@@ -947,12 +965,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
+    # --- Reply to one of our /ask answers = follow-up question, not a note ---
+    follow_key = _ask_followup_key(update)
+    if follow_key and text:
+        history = ASK_MEMORY.get_history(*follow_key, turns=3)
+        await _ask_run(update, text, None, "ask", history=history, prev=follow_key, context=context)
+        return
+
     if text.startswith(("http://", "https://")):
         if is_youtube_url(text):
             await _process_youtube(update, context, text)
             return
         status = StatusMessage(await update.message.reply_text("🔄 Reading link…"))
-        await run_with_deadline(status, _link_job(update, context, text, status))
+        # social posts read many images: they get a longer deadline
+        kw = {"timeout": SOCIAL_JOB_TIMEOUT} if is_social_url(text) else {}
+        await run_with_deadline(status, _link_job(update, context, text, status), **kw)
         return
 
     # --- Queue plain text for /text (Task 4): nothing is lost, user batches ---
@@ -1255,38 +1282,87 @@ async def organize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+SOCIAL_JOB_TIMEOUT = 1500  # s: download + 20 images in chunks of 4 (2 at a time) + note
+SOCIAL_SAVE_MARGIN = 420    # s kept free for analysis + saving after the images
+
+
 async def _link_job(update, context, url, status):
-    """Scrape a public URL and turn it into a knowledge note (under deadline)."""
+    """Scrape a public URL and turn it into a knowledge note (under deadline).
+
+    Social posts additionally download every image of the post, read their
+    text (vision → OCR) and attach the images to the note.
+    """
+    started = time.monotonic()
     content, og_image = None, None
     source_type = "link"
+    social = is_social_url(url)
+    image_urls: List[str] = []
+    # Check before downloading: a repeat must not spend quota or leave attachments.
+    if social and await _reject_duplicate(update, compute_url_fingerprint(url), _wants_force(url)):
+        return
     # X/Twitter first: fxtwitter thread (author self-replies + author's links)
     if is_x_url(url):
         try:
-            content, og_image = await fetch_x_thread(url)
+            content, og_image, image_urls = await fetch_x_thread_full(url)
             if content:
                 source_type = "x-thread"
         except Exception as e:
             logger.warning(f"X thread fetch failed for {url}: {e} — generic scrape fallback")
-            content, og_image = None, None
+            content, og_image, image_urls = None, None, []
     if not content:
-        content, og_image = await parse_link_with_meta(url)
-    if not content:
-        await status.fail(
-            "Could not read the link (it may block bots).\n"
-            "Tip: copy the page text and send it here instead — I'll turn it into a note."
+        if social:
+            content, og_image, image_urls = await parse_link_with_images(url)
+        else:
+            content, og_image = await parse_link_with_meta(url)
+
+    stage = None
+    try:
+        images = None
+        attachments: List[str] = []
+        if social and image_urls:
+            n_found = len(dedupe_urls(image_urls))
+            await status.update(f"🖼️ Reading {n_found} images…")
+            stage = Path(tempfile.mkdtemp(prefix="social_"))
+            try:
+                images = await read_post_images(
+                    image_urls, stage,
+                    deadline=started + SOCIAL_JOB_TIMEOUT - SOCIAL_SAVE_MARGIN,
+                    prefix=f"social-{hashlib.sha1(url.encode()).hexdigest()[:10]}-",
+                )
+                attachments = _save_attachments(images.paths)
+            except Exception as e:
+                logger.error("Reading post images failed for %s: %s", url, e)
+        image_section = images.section() if images else ""
+        if not content and not image_section:
+            await status.fail(
+                "Could not read the link (it may block bots).\n"
+                "Tip: copy the page text and send it here instead — I'll turn it into a note."
+                + ("\nThe post's images could not be read either. Send them as an album "
+                   "with caption /image." if social else "")
+            )
+            return
+        # Image text goes last; if too long, linked resources are trimmed first.
+        llm_text = combine_post_text(content or "", image_section) if image_section else content
+        thumb_rel = "" if attachments else await _fetch_thumbnail(
+            og_image, hashlib.sha1(url.encode()).hexdigest()[:16]
         )
-        return
-    thumb_rel = await _fetch_thumbnail(
-        og_image, hashlib.sha1(url.encode()).hexdigest()[:16]
-    )
-    detail = context.user_data.get("detail_level") or "summarize"
-    await analyze_and_save(
-        update, context, content, detail,
-        source=url, source_type=source_type, source_kind="document",
-        fingerprint=compute_url_fingerprint(url),
-        force=_wants_force(url),
-        thumbnail=thumb_rel,
-    )
+        detail = context.user_data.get("detail_level") or "summarize"
+        result = await analyze_and_save(
+            update, context, llm_text, detail,
+            source=url, source_type=source_type, source_kind="document",
+            fingerprint=compute_url_fingerprint(url),
+            force=_wants_force(url),
+            thumbnail=thumb_rel,
+            attachment=attachments[0] if attachments else None,
+            attachments=attachments,
+            raw_text=images.raw_text() if images and detail != "raw" else "",
+            raw_heading="Image text",
+        )
+        if images and images.found and result is True:
+            await update.message.reply_text(images.summary())
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 async def _text_note_job(update, context, text, detail, status):
@@ -1462,6 +1538,113 @@ async def _research_topic(update, context, topic, status):
     await status.update(
         f"🔎 Research saved!\n📂 {note_path}\n📝 {note_dict.get('title')}"
     )
+
+
+# ---- Ask your notes (local index, never the vault mount) ----
+
+def _ask_followup_key(update) -> Optional[tuple]:
+    """(chat_id, message_id) when the message replies to a remembered /ask answer."""
+    msg = getattr(update, "message", None)
+    reply = getattr(msg, "reply_to_message", None)
+    chat = getattr(update, "effective_chat", None)
+    if reply is None or chat is None:
+        return None
+    key = (chat.id, reply.message_id)
+    return key if ASK_MEMORY.lookup(*key) else None
+
+
+def _split_folder(raw: str) -> tuple:
+    """'#Books what did I save' -> ('Books', 'what did I save')."""
+    raw = raw.strip()
+    if raw.startswith("#"):
+        head, _, rest = raw.partition(" ")
+        return head.lstrip("#") or None, rest.strip()
+    return None, raw
+
+
+def _format_answer(res: dict) -> str:
+    lines = [res["answer"]]
+    if res.get("sources"):
+        lines += ["", "Sources:" if res.get("cited", True) else "Closest notes (not cited):"] + [f"[{s['n']}] {s['title']} — {s['path']}" for s in res["sources"]]
+    if res.get("private_titles"):
+        lines += ["", res.get("private_note", "")] + [f"🔒 {t}" for t in res["private_titles"]]
+    return "\n".join(lines)
+
+
+async def _ask_run(update, question, folder, mode, history=None, prev=None, context=None):
+    """Answer from the note index (plain text) and remember the reply for follow-ups."""
+    status = StatusMessage(await update.message.reply_text("🔎 Searching your notes…"))
+    try:
+        if await asyncio.to_thread(note_index.note_count) == 0:
+            await status.update("The notes index is still being built — try again in a few minutes.")
+            return
+        res = await run_with_deadline(
+            status, vault_qa.answer(question, folder_filter=folder, history=history, mode=mode))
+    except ProviderRateLimitError as e:
+        logger.error(f"Rate Limit or Quota Exceeded: {e}")
+        await status.fail(await _quota_error_text(e))
+        return
+    except AllProvidersFailedError as e:
+        logger.error(f"All providers failed: {[a.get('error') for a in e.attempts]}")
+        await _offer_model_switch(update, context)
+        return
+    except Exception as e:
+        logger.error(f"Ask failed: {e}")
+        await status.fail(f"Ask failed: {redact(e)}")
+        return
+    if res is TIMEOUT:
+        return
+    text = _format_answer(res)
+    parts = [text[i:i + 4000] for i in range(0, len(text), 4000)] or [""]
+    await status.update(parts[0])
+    ids = [status.message.message_id]
+    for extra in parts[1:]:
+        ids.append((await update.message.reply_text(extra)).message_id)
+    # Remember "nothing found" too: a reply to it is a question, not a note.
+    # Question + answer only, never private titles.
+    for mid in ids:
+        ASK_MEMORY.remember(update.effective_chat.id, mid, question, res["answer"], prev)
+
+
+async def _ask_family(update, context, mode, usage):
+    folder, question = _split_folder(" ".join(context.args))
+    if not question:
+        await update.message.reply_text(usage)
+        return
+    await _ask_run(update, question, folder, mode, context=context)
+
+
+async def ask_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _ask_family(update, context, "ask",
+                      "Usage: /ask [#Folder] <question>\nExample: /ask #Books what did I save about habits")
+
+
+async def tools_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _ask_family(update, context, "tools", "Usage: /tools [#Folder] <need>\nExample: /tools screenshot annotation")
+
+
+async def colors_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await _ask_family(update, context, "colors", "Usage: /colors [#Folder] <style>\nExample: /colors dark minimal dashboard")
+
+
+async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/find <words> — index search only, no AI."""
+    folder, rest = _split_folder(" ".join(context.args))
+    if not rest:
+        await update.message.reply_text("Usage: /find [#Folder] <words>")
+        return
+    try:
+        hits = await asyncio.to_thread(note_index.search, rest.split(), folder, 10, True)
+    except Exception as e:
+        logger.error(f"Find failed: {e}")
+        await update.message.reply_text(f"Find failed: {redact(e)}")
+        return
+    seen, lines = set(), []
+    for h in hits:
+        if h["path"] not in seen:
+            seen.add(h["path"])
+            lines.append(f"{'🔒 ' if h['private'] else ''}{h['title']} — {h['path']}")
+    await update.message.reply_text("\n".join(lines)[:4000] or "No matching notes.")
 
 
 # ---- Video handling (#5) ----
@@ -1925,6 +2108,7 @@ async def analyze_and_save(
     thumbnail: str = "",
     attachments: Optional[List[str]] = None,
     raw_text: str = "",
+    raw_heading: str = "📜 Full Transcription",
 ):
     """Run AI analysis and persist the resulting knowledge note.
 
@@ -1993,7 +2177,7 @@ async def analyze_and_save(
             with open(note_file, "a", encoding="utf-8") as f:
                 f.write(
                     "\n\n---\n\n"
-                    "## 📜 Full Transcription\n\n"
+                    f"## {raw_heading}\n\n"
                     f"{raw_text.strip()}\n"
                 )
             logger.info("Appended raw transcript (%d chars) to %s",
@@ -2137,6 +2321,15 @@ async def model_refresh_job(context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+async def note_index_job(context: ContextTypes.DEFAULT_TYPE):
+    """Periodic vault -> local index sync. Never raises."""
+    try:
+        counts = await asyncio.to_thread(note_index.sync_vault, VAULT_PATH)
+        logger.info("Note index sync: %s", counts)
+    except Exception as e:
+        logger.warning("Note index sync failed: %s", e)
+
+
 async def post_init(application: Application):
     """Startup tasks: schedule disk checks, dashboard refresh, and daily model refresh."""
     if application.job_queue:
@@ -2153,6 +2346,14 @@ async def post_init(application: Application):
             first=90,
             name="dashboard_refresh",
         )
+        if NOTE_INDEX_MINUTES > 0:
+            application.job_queue.run_repeating(
+                note_index_job,
+                interval=NOTE_INDEX_MINUTES * 60,
+                first=20,
+                name="note_index",
+                job_kwargs={"max_instances": 1},
+            )
         if MODEL_REFRESH_HOURS > 0:
             application.job_queue.run_repeating(
                 model_refresh_job,
@@ -2198,6 +2399,10 @@ def main():
         app.add_handler(CommandHandler(cmd, set_detail_command))
     app.add_handler(CommandHandler("learn", learn_command))
     app.add_handler(CommandHandler("research", research_command))
+    app.add_handler(CommandHandler("ask", ask_command))
+    app.add_handler(CommandHandler("find", find_command))
+    app.add_handler(CommandHandler("tools", tools_command))
+    app.add_handler(CommandHandler("colors", colors_command))
     app.add_handler(CallbackQueryHandler(model_choice_callback, pattern=r"^swm:(\d+|auto)$"))
     app.add_handler(CallbackQueryHandler(model_tools_callback, pattern=r"^mdl:(test|reset)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))

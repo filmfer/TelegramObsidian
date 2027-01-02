@@ -2,22 +2,25 @@
 # Override in production by placing a custom file at data/models.yaml.
 
 free:
+  # Gemini is tried in this order. Flash-Lite first: on the free tier it answers in
+  # seconds while the larger models often hang (checked 2027-01-02).
+  - id: gemini/gemini-3.5-flash-lite
+    ctx: 1048576
+    vision: true
+  - id: gemini/gemini-3.8-flash
+    ctx: 1048576
+    vision: true
   - id: gemini/gemini-4-hydrogen
     ctx: 1048576
     vision: true
   - id: gemini/gemini-helium
     ctx: 1048576
     vision: true
-  - id: gemini/gemini-3.8-flash
-    ctx: 1048576
-    vision: true
-  - id: gemini/gemini-3.5-flash-lite
-    ctx: 1048576
   - id: groq/llama-3.3-70b-versatile
   - id: groq/openai/gpt-oss-120b
+  - id: groq/qwen/qwen3.8-27b
+    vision: true
   - id: zai/glm-4.5-flash
-    ctx: 128000
-  - id: zai/glm-4-flash
     ctx: 128000
   - id: groq/openai/gpt-oss-20b
   - id: groq/llama-3.1-8b-instant

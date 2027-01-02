@@ -131,7 +131,7 @@ def test_registry():
           "gemini/gemini-4-neon" in reg["paid"])
     check("gemini-4 context is 1048576", context_for("gemini/gemini-4-hydrogen") == 1048576)
     check("gemini-4-hydrogen is vision", is_vision("gemini/gemini-4-hydrogen"))
-    check("gemini-3.5-flash-lite is not vision", not is_vision("gemini/gemini-3.5-flash-lite"))
+    check("gemini-3.5-flash-lite is vision", is_vision("gemini/gemini-3.5-flash-lite"))
 
     with tempfile.TemporaryDirectory() as td:
         ov = Path(td) / "models.yaml"
@@ -192,9 +192,10 @@ def test_free_pool():
     check("interleaving: limit=4 includes groq, zai, gemini, openrouter",
           provs4 == {"groq", "zai", "gemini", "openrouter"})
 
+    from llm.model_registry import free_models
     gem_in_pool = [m for m in pool if m.startswith("gemini/")]
-    check("gemini order follows registry (hydrogen first)",
-          gem_in_pool[:3] == ["gemini/gemini-4-hydrogen", "gemini/gemini-helium", "gemini/gemini-3.8-flash"])
+    check("gemini order follows the registry",
+          gem_in_pool == [m for m in free_models() if m in gem_in_pool] and len(gem_in_pool) >= 2)
     check("70b ranked before 8b", pool.index("groq/llama-3.3-70b-versatile") < pool.index("groq/llama-3.1-8b-instant"))
     with patch.dict(os.environ, {"LLM_FREE_MODELS": "gemini/gemini-4-hydrogen"}):
         check("LLM_FREE_MODELS pinned first", free_pool(catalog, info)[0] == "gemini/gemini-4-hydrogen")
@@ -208,7 +209,7 @@ class FakeLLM:
         self.script = {k: list(v) for k, v in script.items()}
         self.calls = []
 
-    async def __call__(self, model, system, user, max_tokens):
+    async def __call__(self, model, system, user, max_tokens, timeout=None):
         self.calls.append((model, max_tokens))
         outcomes = self.script.get(model) or ["ok from " + model]
         out = outcomes.pop(0) if len(outcomes) > 1 else outcomes[0]
@@ -301,13 +302,21 @@ def test_chat():
             text, meta = run(prov.chat("sys", "hi", max_tokens=500, max_wait=60))
         check("max_wait: waited for cool-down then answered", text == "recovered" and slept and slept[0] <= 12)
 
-        # g) transient error → one retry on the same model
+        # g) transient (non-timeout) error → one retry on the same model
         _setup_catalog()
-        fake = FakeLLM({"gemini/gemini-4-hydrogen": [Timeout("timed out"), "second try"]})
+        fake = FakeLLM({"gemini/gemini-4-hydrogen": [ApiErr("The model is overloaded", 503), "second try"]})
         with patch.object(prov, "litellm_acompletion", fake), patch("asyncio.sleep", fake_sleep):
             text, meta = run(prov.chat("sys", "hi", max_tokens=500))
         check("transient error retried on same model", text == "second try"
               and meta["model"] == "gemini/gemini-4-hydrogen")
+
+        # g2) timeout → no same-model retry (moves on to the next model)
+        _setup_catalog()
+        fake = FakeLLM({"gemini/gemini-4-hydrogen": [Timeout("timed out"), "second try"]})
+        with patch.object(prov, "litellm_acompletion", fake), patch("asyncio.sleep", fake_sleep):
+            text, meta = run(prov.chat("sys", "hi", max_tokens=500))
+        check("timeout not retried on same model",
+              sum(m == "gemini/gemini-4-hydrogen" for m, _ in fake.calls) == 1)
 
         # h) auth failure → whole provider skipped afterwards
         _setup_catalog()
@@ -392,6 +401,7 @@ def test_paid_guard():
                                "paid_usage": {"date": prov._utc_today(), "count": 1}})
 
         # explicit first choice paid model is always allowed and not counted
+        HEALTH.reset()  # earlier timeout/transient cases cooled models down
         prov.set_current_model("gemini/gemini-4-neon")
         fake = FakeLLM({})
         with patch.dict(os.environ, {"LLM_PAID_DAILY_LIMIT": "0"}), \

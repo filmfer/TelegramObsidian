@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 
 import yaml
 
+from storage import note_index
 from storage.emergency_export import mirror_content, save_fallback
 
 logger = logging.getLogger(__name__)
@@ -221,4 +222,9 @@ def write_note_to_vault(note: Dict[str, Any]) -> Optional[str]:
         return None
     # Second copy outside the rclone/Drive chain (agent-data volume).
     mirror_content(note_rel, full_note)
+    try:  # make the note searchable right away (from the text already in memory)
+        st = os.stat(Path(vault_root) / note_rel)
+        note_index.index_note(note_rel, full_note, st.st_mtime, st.st_size)
+    except Exception as e:
+        logger.warning("Could not index new note %s: %s", note_rel, e)
     return note_rel

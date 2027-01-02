@@ -21,6 +21,7 @@ llm/provider.py            litellm multi-provider fallback chain + /models; mode
 llm/analyzer.py            prompts (knowledge/research/video/book) + META_JSON parsing
 parsers/document_parser.py PDF · DOCX · XLSX · TXT · MD · JSON · CSV · EML
 parsers/link_parser.py     3-layer scraper (headers → cloudscraper → jina.ai), SSRF-safe, og:image
+parsers/social_images.py   social-post images: find (HTML/JSON-LD/markdown), download safely, read via vision/OCR
 parsers/book_parser.py     e-book metadata + text (PDF/EPUB/MOBI/AZW/AZW3/AZW4/DJVU/FB2/LIT)
 parsers/audio_parser.py    Groq Whisper transcription
 parsers/video_parser.py    YouTube metadata/transcript; uploaded video → ffmpeg audio
@@ -45,6 +46,7 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 | 📄 Documents: `PDF · DOCX · XLSX · TXT · MD · JSON · CSV · EML` | Full-text extraction → knowledge note |
 | 🔗 Links (`https://…`) | 3-layer scraping chain, SSRF-safe, `og:image` thumbnail |
 | 🧵 X/Twitter threads | Free fxtwitter API → author self-reply thread **+ author's external links fetched and merged** → one note (fallback: generic chain) |
+| 🖼️ Social posts with images (carousels) | Every image of the post is downloaded (max `SOCIAL_MAX_IMAGES`), its text read (vision → OCR per chunk) and added to the note under *Text from the post's images* (full text also under `## Image text`); the images are attached as a gallery; the reply says "X of N images read" and how many failed. See *Social posts* below. |
 | 🎬 YouTube / video links | Caption transcript (manual → auto-generated → auto-translated; any URL format incl. `m.`/`music.`/`shorts`/`embed`/`live` and `?si=` params) → summary note with video info + thumbnail |
 | 🎥 Uploaded videos (≤20MB) | Size pre-checked against the Bot API limit → ffmpeg extracts audio → Whisper → summary note |
 | 📖 E-books: `EPUB · MOBI · AZW/AZW3/AZW4 · DJVU · FB2 · LIT · PDF` | Real chapters detected (EPUB/FB2 TOC, PDF headings) → detailed per-chapter summaries → multi-page study note + the complete book saved as Markdown (background, live progress) |
@@ -66,6 +68,17 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 | `/book` | Deep book mode: chapter-by-chapter summaries + full-text Markdown (background) |
 | `/handwritten` ⚠️ | Handwritten photo → **verbatim** transcription (pt-PT), title + categories only — content untouched *(under development)* |
 | `/learn` ⚠️ | Teach the bot your handwriting: photo + correct text → used as few-shot reference *(under development)* |
+
+### Social posts with images
+
+| Site | Support |
+|---|---|
+| X / Twitter | Reliable — photos of the tweet, the author's self-reply thread and the quoted tweet (videos are skipped) |
+| Threads, Instagram, Facebook, LinkedIn | **Best effort** — these sites hide images behind a login and the bot never logs in, so often nothing (or only a preview image) is available |
+| Reddit, Pinterest, TikTok, Bluesky | Best effort (og/twitter images, JSON-LD, `<img>`/srcset) |
+
+For the best-effort sites, send screenshots as an **album with caption `/image`** instead.
+Images under 200×200 px, avatars/icons/emoji, duplicates, files over 10 MB and non-images are skipped.
 
 ### Book notes (v1.5)
 
@@ -97,6 +110,10 @@ and `BOOK_FULLTEXT` in `.env`.
 | `/disk` | Check vault disk usage & warnings if space < 20% |
 | `/vault` | Verify vault sync health — mount status, write test, disk space, recent notes |
 | `/research <topic>` | Deep web research with cited sources |
+| `/ask <question>` | Answer from your vault via a local search index (optional `#Folder` first); reply to an answer to follow up. Private folders are never sent to an AI model |
+| `/find <words>` | Search the notes index only (no AI), top 10 titles + paths |
+| `/tools <need>` | List tools/apps and links found in your notes |
+| `/colors <style>` | List palettes, fonts and design ideas (hex codes as written in your notes) |
 | `/models` | List working LLM models, tap to switch instantly |
 | `/organize preview` | Show which sparse category folders would be merged (keyword rules + manual taxonomy; sub-folders preserved) |
 | `/organize` | Propose merges → confirm via inline keyboard → applies with a git commit; sub-category folders move intact under the target |
@@ -304,7 +321,9 @@ cd TelegramAgent/bot && docker compose up -d --build
 | `CATEGORY_TAXONOMY_PATH` | `config/category_taxonomy.yaml` | `/organize` rules |
 | `DASHBOARD_DAYS` | `7` | window for the auto-generated `Recent Notes.md` |
 | `X_THREAD_MAX_LINKS` | `3` | max external links followed inside an X/Twitter thread |
-| `VISION_MODEL` | auto-pick (`zai/glm-4v-flash` → Groq llama-vision → OpenRouter qwen-vl) | LLM with image support for photo/album ingestion; falls back to Tesseract OCR |
+| `VISION_MODEL` | auto-pick (Gemini 3.5 Flash-Lite → Groq Qwen 3.8 → other free Gemini models) | LLM with image support for photo/album ingestion; falls back to Tesseract OCR |
+| `VISION_TIMEOUT_SECONDS` | `60` | per-model timeout of one vision call (free Gemini vision models are tried first) |
+| `SOCIAL_MAX_IMAGES` | `20` | max images downloaded and read per social post |
 | `HANDWRITTEN_LANG` | `pt-PT` | language hint for handwritten transcription ⚠️ dev |
 | `OCR_LANG` | `por` | Tesseract language for the handwriting OCR fallback |
 | `HANDWRITING_REF_DIR` | `data/handwriting_ref` | `/learn` few-shot samples (persist in the Docker volume) |
