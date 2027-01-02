@@ -643,6 +643,66 @@ with tempfile.TemporaryDirectory() as td:
           r1.failed == 1 and untouched and (v / "Finance" / "Sub" / "s.md").is_file()
           and not (v / "OddStuff" / "Sub").exists())
 
+# ---- PR #20 review ----
+
+# A damaged recovery file is kept under another name, never overwritten.
+for label, damaged in (("broken JSON", '[{"vault": "/old", "src"'), ("not a list", '{"a": 1}'),
+                       ("a bad entry", '[{"vault": "/old"}]')):
+    with tempfile.TemporaryDirectory() as td:
+        v = _sparse_vault(td, 1)
+        PENDING_FILE.write_text(damaged, encoding="utf-8")
+        before = set(PENDING_FILE.parent.glob("pending-damaged-*.json"))
+        r = apply_merge_report(str(v), PLAN)
+        new = set(PENDING_FILE.parent.glob("pending-damaged-*.json")) - before
+        check(f"Damaged recovery file ({label}) is set aside and /organize goes on",
+              r.moved == 1 and len(new) == 1 and new.pop().read_text(encoding="utf-8") == damaged)
+
+# Removing a record never loses the good ones next to a damaged entry.
+with tempfile.TemporaryDirectory() as td:
+    good = [{"vault": td, "src": s, "dest": "x.md", "kind": "note"} for s in ("a.md", "b.md")]
+    PENDING_FILE.write_text(json.dumps(good + [{"vault": "/old"}]), encoding="utf-8")
+    p = vo._Pending(Path(td))
+    p.remove("missing.md")
+    after_missing = [e["src"] for e in p.entries()]
+    p.remove("a.md")
+    check("Removing a record keeps the other ones of a damaged file",
+          after_missing == ["a.md", "b.md"] and [e["src"] for e in p.entries()] == ["b.md"])
+    PENDING_FILE.unlink()
+
+# A half-written undo row that can't be taken back: the list is not reported as complete.
+with tempfile.TemporaryDirectory() as td:
+    j = vo._Journal()
+    j.add("a.md", "b.md")
+    orig_open, orig_truncate = Path.open, os.truncate
+
+    class _HalfRow:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.fh.close()
+
+        def write(self, text):
+            self.fh.write(text[:3])
+            raise OSError(28, "No space left on device")
+
+    def _no_truncate(*a, **k):
+        raise OSError(5, "Input/output error")
+
+    Path.open = lambda self, *a, **k: _HalfRow(orig_open(self, *a, **k))  # type: ignore[method-assign]
+    os.truncate = _no_truncate
+    raised = False
+    try:
+        j.add("c.md", "d.md")
+    except OSError:
+        raised = True
+    finally:
+        Path.open, os.truncate = orig_open, orig_truncate  # type: ignore[method-assign]
+    check("A damaged undo list is not reported as complete", raised and j.saved_path() is None)
+
 suggest = make_keyword_suggester()
 check("Keyword suggester no match → None", suggest("MiscNotes", ["AI", "Programming"]) is None)
 

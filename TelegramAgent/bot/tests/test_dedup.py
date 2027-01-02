@@ -100,7 +100,8 @@ with dedup_store._connect() as conn:
                                   timedelta(minutes=59))):
         conn.execute("UPDATE pending_items SET received_at = ? WHERE id = ?",
                      ((datetime.now() - age).isoformat(timespec="seconds"), item_id))
-pending_expire(1, keep=[ids[1]])
+gone = pending_expire(1, keep=[ids[1]])
+check("Expiry returns what it removed", [(g["item_type"], g["content"]) for g in gone] == [("text", "expired")])
 check("Expiry drops items just past the limit but not busy or fresh ones",
       [i["content"] for i in pending_list(123, "text")] == ["busy", "fresh"])
 

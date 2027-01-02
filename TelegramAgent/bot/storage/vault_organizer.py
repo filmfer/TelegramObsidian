@@ -589,9 +589,16 @@ class _Pending:
         self._vault = str(vault)
         self._path = _journal_dir() / "pending.json"
 
+    def _set_aside(self) -> None:
+        """Keep a damaged file under another name, so saving can't wipe its records."""
+        kept = self._path.with_name(f"pending-damaged-{time.time_ns()}.json")
+        os.replace(self._path, kept)
+        logger.error(f"Damaged pending moves kept as {kept} — check it by hand")
+
     def _load(self, strict: bool = False) -> List[Dict[str, Any]]:
+        """The saved entries; ``strict`` (before a save) never loses a damaged file."""
         try:
-            raw = self._path.read_text(encoding="utf-8")
+            raw = self._path.read_text(encoding="utf-8", errors="replace")
         except FileNotFoundError:
             return []
         except OSError as e:
@@ -603,9 +610,13 @@ class _Pending:
             data = json.loads(raw)
         except json.JSONDecodeError as e:
             logger.warning(f"Corrupt pending moves {self._path}: {e}")
+            if strict:
+                self._set_aside()
             return []
         if not isinstance(data, list):
             logger.warning(f"Corrupt pending moves {self._path}: expected list")
+            if strict:
+                self._set_aside()
             return []
         entries: List[Dict[str, Any]] = []
         for item in data:
@@ -625,6 +636,8 @@ class _Pending:
                 })
             else:
                 logger.warning(f"Ignoring malformed pending entry in {self._path}")
+        if strict and len(entries) != len(data):
+            self._set_aside()
         return entries
 
     def _save(self, entries: List[Dict[str, Any]]) -> None:
@@ -668,7 +681,13 @@ class _Pending:
         self._save(all_entries)
 
     def remove(self, src: str) -> None:
-        all_entries = self._load()
+        if self.find(src) is None:
+            return  # nothing to save, so leave the file as it is
+        try:
+            all_entries = self._load(strict=True)
+        except OSError as e:
+            logger.warning(f"Could not read pending moves {self._path}: {e}")
+            return
         kept = [
             e for e in all_entries
             if not (e["vault"] == self._vault and e["src"] == src)
@@ -724,6 +743,7 @@ class _Journal:
             try:
                 os.truncate(self._path, size_before)  # no half row before the next one
             except OSError as e:
+                self._complete = False
                 logger.warning(f"Could not revert a partial journal row: {e}")
             raise
         self._count += 1
