@@ -603,7 +603,7 @@ def test_book_pipeline_fixes() -> None:
     from types import SimpleNamespace
     import bot
     from storage.book_progress import clear_progress, load_progress, progress_key
-    from storage.dedup_store import record_processed
+    from storage.dedup_store import check_duplicate, record_processed
 
     orig_sleep = asyncio.sleep
 
@@ -809,7 +809,10 @@ def test_book_pipeline_fixes() -> None:
     async def fake_sum_ok(make_prompt, text: str, chunk_chars: int = 0) -> str:
         return f"ok:{text}"
 
-    async def fake_arecord_fail(*_a, **_k) -> bool:
+    record_calls = []
+
+    async def fake_arecord_fail(*a, **_k) -> bool:
+        record_calls.append(a)
         return False
 
     with patch.object(asyncio, "sleep", fast_sleep), \
@@ -824,14 +827,34 @@ def test_book_pipeline_fixes() -> None:
             fingerprint=fp_f,
         ))
     pfile_f = Path(os.environ["BOOK_PROGRESS_DIR"]) / f"{pkey_f}.json"
+    check("dedup insert was attempted for the book",
+          len(record_calls) == 1 and record_calls[0][0] == fp_f)
     check("failed dedup insert keeps checkpoint file", pfile_f.exists())
     clear_progress(pkey_f)
     check("record_processed returns True on insert",
           record_processed("fp-dedup-unit-1", "book", "src", "books/u1.md") is True)
+    check("record_processed really inserted the row",
+          (check_duplicate("fp-dedup-unit-1") or {}).get("note_path") == "books/u1.md")
     check("record_processed returns True on re-insert",
           record_processed("fp-dedup-unit-1", "book", "src", "books/u1.md") is True)
     check("record_processed returns False on empty fingerprint",
           record_processed("", "book", "src", "books/u1.md") is False)
+
+    # (f2) Nothing finished yet: the pause must not promise a resume
+    async def fail_all(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        raise prov.ProviderRateLimitError("busy", retry_in=60)
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: make_chapters(5, "none")), \
+            patch.object(bot, "summarize_chapter", fail_all), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_n = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), make_meta("Nothing Done Book"), "book",
+            "", None, st_n, fingerprint="fp-nothing-done",
+        ))
+    check("pause with no finished chapters promises no resume",
+          "No chapters finished yet" in st_n.texts[-1] and "resume" not in st_n.texts[-1])
 
     # (g) Threshold: 1 failed of 5 pauses; 1 failed of 10 is accepted (and keeps checkpoint)
     async def fail_ch3_only(make_prompt, text: str, chunk_chars: int = 0) -> str:

@@ -1880,8 +1880,8 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
         if pkey in _active_book_keys:
             await _safe_edit(
                 status,
-                f"⏳ “{title}” is already being processed — wait for it to finish; "
-                f"the note will appear when it is done.",
+                f"⏳ “{title}” is already being processed — watch its status message. "
+                f"If that run pauses or fails, send the file again.",
             )
             return
         _active_book_keys.add(pkey)
@@ -1965,7 +1965,9 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
                 logger.warning("Book '%s' chapter %d failed: %s", title, i,
                                getattr(e, "attempts", None) or e)
                 if consecutive >= BOOK_MAX_CONSECUTIVE_FAILS:
-                    if last_save_ok:
+                    if not persisted and last_save_ok:
+                        save_note = "No chapters finished yet — send the same file again later."
+                    elif last_save_ok:
                         save_note = (
                             f"✅ {persisted} chapters saved — send the same file again later "
                             f"to resume where it stopped."
@@ -2001,7 +2003,9 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
             except (ProviderRateLimitError, AllProvidersFailedError) as e:
                 logger.warning("Book '%s' chapter %d failed again: %s", title, i, e)
         if failed and len(failed) > total * BOOK_MAX_FAILED_RATIO:
-            if last_save_ok:
+            if not persisted and last_save_ok:
+                save_note = "No chapters finished yet — send the same file again later."
+            elif last_save_ok:
                 save_note = (
                     f"{persisted} chapters saved — send the same file "
                     f"again later to finish."
