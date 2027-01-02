@@ -285,21 +285,24 @@ def _blocking(name: str, fn, *args):
 
 
 async def _owner_only(update) -> bool:
-    """False (after saying so) outside the owner chat.
+    """False (after saying so) unless the sender is the owner, whatever the chat.
 
-    Without TELEGRAM_CHAT_ID the owner is the only allowed user; with several
-    allowed users nobody can be told apart, so the command is refused.
+    A private TELEGRAM_CHAT_ID is the owner's user id. When it is unset or a
+    group (negative: it names no one), the owner is the only allowed user; with
+    several nobody can be told apart, so the command is refused.
     """
-    owner = TELEGRAM_CHAT_ID
-    if owner is None and len(ALLOWED_IDS) == 1:
-        owner = next(iter(ALLOWED_IDS))
+    owner = TELEGRAM_CHAT_ID if (TELEGRAM_CHAT_ID or 0) > 0 else None
+    users = [i for i in ALLOWED_IDS if i > 0]
+    if owner is None and len(users) == 1:
+        owner = users[0]
     if owner is None:
         await _msg(update).reply_text(
-            "This command is only for the owner: set TELEGRAM_CHAT_ID in .env first.")
+            "This command is only for the owner: set TELEGRAM_CHAT_ID in .env "
+            "to your own (private chat) id first.")
         return False
-    if update.effective_chat.id == owner:
+    if update.effective_user and update.effective_user.id == owner:
         return True
-    await _msg(update).reply_text("This command is not available in this chat.")
+    await _msg(update).reply_text("This command is only for the owner.")
     return False
 
 

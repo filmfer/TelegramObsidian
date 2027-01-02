@@ -7,6 +7,7 @@ Run:
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -270,6 +271,58 @@ with tempfile.TemporaryDirectory() as td:
     r = apply_merge_report(str(v), PLAN)
     os.environ["ORGANIZE_JOURNAL_DIR"] = good_dir
     check("Unwritable undo list is reported as missing", r.moved == 1 and r.journal is None)
+
+# ---- PR #17 review: no incomplete notes, no lost export copies ----
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    orig_open = Path.open
+
+    class _FullDisk:
+        """Creates the file, writes half of it, then fails."""
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.fh.close()
+
+        def write(self, text):
+            self.fh.write(text[:5])
+            raise OSError(5, "Input/output error")
+
+    def _half_open(self, mode="r", *a, **k):
+        fh = orig_open(self, mode, *a, **k)
+        return _FullDisk(fh) if mode == "x" and str(self).startswith(str(v)) else fh
+
+    Path.open = _half_open  # type: ignore[method-assign]
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.open = orig_open  # type: ignore[method-assign]
+    left = list((v / "Finance").glob("o0*.md"))
+    r2 = apply_merge_report(str(v), PLAN)
+    check("A failed write leaves no incomplete note behind",
+          r1.failed == 1 and not left and r2.moved == 1
+          and [p.name for p in (v / "Finance").glob("o0*.md")] == ["o0.md"])
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    (v / "OddStuff" / "Keep").mkdir()
+    (v / "OddStuff" / "Keep" / "k.md").write_text(ODD_NOTE, encoding="utf-8")
+    shutil.rmtree(EXPORT)
+    for rel, text in (("OddStuff/o0.md", ODD_NOTE), ("OddStuff/Keep/k.md", ODD_NOTE),
+                      ("Finance/o0.md", "only copy"), ("Finance/Keep/k.md", "only sub copy")):
+        (EXPORT / rel).parent.mkdir(parents=True, exist_ok=True)
+        (EXPORT / rel).write_text(text, encoding="utf-8")
+    apply_merge_report(str(v), PLAN)
+    got = {p.relative_to(EXPORT).as_posix(): p.read_text(encoding="utf-8")
+           for p in EXPORT.rglob("*.md")}
+    check("Different notes already in the export are kept",
+          got.get("Finance/o0-2.md") == "only copy" and "body" in got.get("Finance/o0.md", "")
+          and got.get("Finance/Keep/k-2.md") == "only sub copy"
+          and got.get("Finance/Keep/k.md") == ODD_NOTE and len(got) == 4)
 
 suggest = make_keyword_suggester()
 check("Keyword suggester no match → None", suggest("MiscNotes", ["AI", "Programming"]) is None)
