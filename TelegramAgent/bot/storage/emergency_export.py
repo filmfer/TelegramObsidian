@@ -117,13 +117,32 @@ def _write_export(note_rel: str, content: str, unique: bool = False) -> Optional
         return None
 
 
-def mirror_content(note_rel: str, content: str) -> Optional[str]:
+def _set_aside(path: Path) -> None:
+    """Rename an export file to a free ``-2``, ``-3``, ... name: it may be the only copy."""
+    idx = 2
+    while (kept := path.with_name(f"{path.stem}-{idx}{path.suffix}")).exists():
+        idx += 1
+    path.rename(kept)
+    logger.info("Emergency export: kept a different %s as %s", path.name, kept.name)
+
+
+def mirror_content(note_rel: str, content: str, keep_existing: bool = False) -> Optional[str]:
     """Mirror a just-written note from memory (not by re-reading the vault).
 
     Re-reading from the rclone FUSE mount right after the write can fail with
     EIO while the file is still uploading; the caller already holds the text.
+    With ``keep_existing``, a different file already at that path is renamed, not
+    replaced: it can be a note that only ever reached the export.
     Returns the export-relative path, or None on failure (always logged).
     """
+    if keep_existing:
+        old = _safe_export_dest(note_rel)
+        try:
+            if old and old.is_file() and old.read_text(encoding="utf-8", errors="ignore") != content:
+                _set_aside(old)
+        except OSError as e:
+            logger.error(f"Emergency export could not keep the existing {note_rel}: {e}")
+            return None
     dest = _write_export(note_rel, content, unique=False)
     if dest is None:
         return None
@@ -141,7 +160,12 @@ def mirror_move(old_rel: str, new_rel: str) -> None:
         return
     try:
         if old.is_dir():
-            shutil.copytree(old, new, dirs_exist_ok=True)
+            for src in [p for p in old.rglob("*") if p.is_file()]:
+                dest = new / src.relative_to(old)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                if dest.is_file() and dest.read_bytes() != src.read_bytes():
+                    _set_aside(dest)
+                shutil.copy2(src, dest)
             shutil.rmtree(old)
         elif old.is_file() and new.is_file():
             old.unlink()

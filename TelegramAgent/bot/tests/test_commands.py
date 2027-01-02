@@ -177,7 +177,7 @@ def test_status_healthy():
     with patch.object(bot, "_last_index_sync", {"errors": 0}):
         check("index note gone after the pass", "still filling" not in status()[-1])
     check("/syncstatus force explains itself", "nothing needs to be forced" in status("/syncstatus force")[-1])
-    check("other chats are told", status(chat=7) == ["This command is not available in this chat."])
+    check("other chats are told", status(chat=7) == ["This command is only for the owner."])
     hazard = Path(bot.VAULT_PATH, "secrets")
     hazard.mkdir()
     out = status()[-1]
@@ -428,7 +428,7 @@ def test_dashboard_and_export():
     check("export shows progress then result", len(replies) == 2 and "Export complete" in replies[-1])
     update, replies, _ = fake_update("/export", chat=7)
     run(bot.export_command(update, ctx()))
-    check("export refused elsewhere", replies == ["This command is not available in this chat."])
+    check("export refused elsewhere", replies == ["This command is only for the owner."])
 
 
 def test_attachments_keep_both():
@@ -518,7 +518,21 @@ def test_owner_commands_without_chat_id():
 
     check("no chat id, several users: refused", allowed({42, 7}, 7)[0] is False)
     check("no chat id, one user: that user is the owner", allowed({42}, 42) == (True, []))
-    check("no chat id, one user: other chats refused", allowed({42}, 7)[0] is False)
+    check("no chat id, one user: other users refused", allowed({42}, 7)[0] is False)
+
+
+def test_owner_is_the_sender_not_the_chat():
+    def allowed(chat_id, ids, sender, chat):
+        update, _, _ = fake_update("/export", chat=chat)
+        update.effective_user.id = sender
+        with patch.object(bot, "TELEGRAM_CHAT_ID", chat_id), patch.object(bot, "ALLOWED_IDS", ids):
+            return run(bot._owner_only(update))
+
+    group = -100
+    check("group chat id, several users: refused", not allowed(group, frozenset({group, 42, 7}), 7, group))
+    check("group chat id, one user: that user is the owner", allowed(group, frozenset({group, 42}), 42, group))
+    check("the owner is recognised in a group", allowed(42, frozenset({42, 7}), 42, group))
+    check("another allowed user in that group is refused", not allowed(42, frozenset({42, 7}), 7, group))
 
 
 def test_status_counts_failed_checks():

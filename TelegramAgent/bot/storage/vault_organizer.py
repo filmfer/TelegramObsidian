@@ -266,7 +266,7 @@ def _move_note(note: Path, dst_dir: Path, vault: Path, new_category: str,
     dest = _write_unique(dst_dir, note, new_text)
     note.unlink()
     dest_rel = dest.relative_to(vault).as_posix()
-    if mirror_content(dest_rel, new_text):
+    if mirror_content(dest_rel, new_text, keep_existing=True):
         mirror_move(note.relative_to(vault).as_posix(), dest_rel)
     return dest
 
@@ -281,12 +281,21 @@ def _write_unique(dst_dir: Path, note: Path, text: str) -> Path:
         suffix = "" if n == 0 else "-moved" if n == 1 else f"-moved-{n}"
         dest = dst_dir / f"{note.stem}{suffix}{note.suffix}"
         try:
-            with dest.open("x", encoding="utf-8") as fh:
-                fh.write(text)
-            return dest
+            fh = dest.open("x", encoding="utf-8")
         except FileExistsError:
             if dest.is_file() and dest.read_text(encoding="utf-8", errors="ignore") == text:
                 return dest
+            continue
+        try:
+            with fh:
+                fh.write(text)
+            return dest
+        except OSError:
+            try:
+                dest.unlink()  # ours and incomplete: a retry would leave it as an extra note
+            except OSError as e:
+                logger.warning(f"Could not remove incomplete {dest}: {e}")
+            raise
     raise AssertionError("unreachable")
 
 
