@@ -8,7 +8,7 @@ from __future__ import annotations
 import logging
 import re
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -83,7 +83,23 @@ def fetch_youtube_transcript(video_id: str) -> Optional[str]:
     return None
 
 
+Cues = List[Tuple[float, str]]
+
+
+def fetch_youtube_cues(video_id: str) -> Optional[Cues]:
+    """Like fetch_youtube_transcript, but as (start_seconds, text) cues."""
+    return _snippets_yt_api(video_id) or _cues_ytdlp(video_id)
+
+
+def _join_cues(cues: Optional[Cues]) -> Optional[str]:
+    return " ".join(t for _, t in cues or []).strip() or None
+
+
 def _transcript_yt_api(video_id: str) -> Optional[str]:
+    return _join_cues(_snippets_yt_api(video_id))
+
+
+def _snippets_yt_api(video_id: str) -> Optional[Cues]:
     """youtube-transcript-api captions.
 
     Fallback order: manual captions in preferred languages → any available
@@ -124,15 +140,19 @@ def _transcript_yt_api(video_id: str) -> Optional[str]:
             if fetched is None:
                 return None
 
-        parts = [snip.text for snip in fetched]
-        text = " ".join(parts).replace("\n", " ").strip()
-        return text or None
+        cues = [(float(snip.start), snip.text.replace("\n", " ").strip())
+                for snip in fetched]
+        return [c for c in cues if c[1]] or None
     except Exception as e:
         logger.warning(f"YouTube transcript-api failed for {video_id}: {e}")
         return None
 
 
 def _fetch_transcript_ytdlp(video_id: str, proxy: Optional[str] = None) -> Optional[str]:
+    return _join_cues(_cues_ytdlp(video_id, proxy))
+
+
+def _cues_ytdlp(video_id: str, proxy: Optional[str] = None) -> Optional[Cues]:
     """
     Layer 2 — download subtitles with yt-dlp (writesubtitles + writeautomaticsub,
     skip_download=True) and parse them out. Uses a different request path to
@@ -173,66 +193,85 @@ def _fetch_transcript_ytdlp(video_id: str, proxy: Optional[str] = None) -> Optio
 
     url = track.get("url") if track else None
     if url:
-        return _fetch_and_parse_vtt(url, proxy)
+        return _fetch_vtt_cues(url, proxy)
     return None
 
 
 def _fetch_and_parse_vtt(url: str, proxy: Optional[str] = None) -> Optional[str]:
     """Download a VTT/SRT transcript URL and strip timestamps/tags."""
-    import re
+    return _join_cues(_fetch_vtt_cues(url, proxy))
 
+
+def _fetch_vtt_cues(url: str, proxy: Optional[str] = None) -> Optional[Cues]:
     try:
-        proxies = {"http://": proxy, "https://": proxy} if proxy else None
-        r = httpx.get(url, headers=UA, timeout=60, proxies=proxies)
+        extra = {"proxy": proxy} if proxy else {}
+        r = httpx.get(url, headers=UA, timeout=60, **extra)
         r.raise_for_status()
         raw = r.text
     except Exception as e:
         logger.warning(f"Could not fetch subtitle URL: {e}")
         return None
+    return _parse_vtt_cues(raw) or None
 
-    lines = []
-    for line in raw.splitlines():
-        line = line.strip()
-        if not line:
+
+def _parse_vtt_cues(raw: str) -> Cues:
+    """(start, text) cues, without the rolling repeats of auto-captions."""
+    stamp = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{3})\s*-->")
+    lines = [line.strip() for line in raw.splitlines()]
+    cues: Cues = []
+    start, previous = None, ""
+    for i, line in enumerate(lines):
+        m = stamp.match(line)
+        if m:
+            h, mins, secs, ms = (int(g or 0) for g in m.groups())
+            start = h * 3600 + mins * 60 + secs + ms / 1000
             continue
-        if line.lstrip().isdigit():  # srt index
+        if start is None or not line or line.startswith("NOTE"):
             continue
-        if "-->" in line:  # timestamp cue
-            continue
-        if line.startswith("WEBVTT") or line.startswith("Kind:") or \
-           line.startswith("Language:") or line.startswith("NOTE"):
-            continue
-        # strip inline VTT tags
+        if line.isdigit() and i + 1 < len(lines) and stamp.match(lines[i + 1]):
+            continue  # SRT index
         line = re.sub(r"<[^>]+>", "", line)
-        line = line.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ")
-        if line:
-            lines.append(line)
-    text = " ".join(lines).strip()
-    return text or None
+        line = line.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+        line = line.replace("&nbsp;", " ").strip()
+        if line and line != previous:
+            cues.append((start, line))
+            previous = line
+    return cues
 
 
-def download_youtube_audio(video_id: str, dest_mp3: str, proxy: Optional[str] = None) -> bool:
+def download_youtube_audio(video_id: str, dest_mp3: str, proxy: Optional[str] = None) -> Optional[str]:
     """
     Layer 3 — download just the audio track of a video (best free fallback
-    for videos with no subtitles). Returns True on success.
+    for videos with no subtitles). The native container is kept, so the real
+    path of the downloaded file is returned (None on failure / live stream).
     """
     video_url = f"https://www.youtube.com/watch?v={video_id}"
+    dest = Path(dest_mp3)
+
+    def refuse_live(info, *, incomplete=False):
+        if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+            return "live streams are not supported"
+        return None
+
     try:
         import yt_dlp
 
         opts = {
-            "format": "bestaudio/best",
-            "outtmpl": dest_mp3.replace(".mp3", ".%(ext)s"),
+            "format": "worstaudio[abr>=48]/bestaudio/best",
+            "outtmpl": str(dest.with_suffix("")) + ".%(ext)s",
             "noplaylist": True,
+            "match_filter": refuse_live,
         }
         if proxy:
             opts["proxy"] = proxy
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([video_url])
-        return Path(dest_mp3).is_file() and Path(dest_mp3).stat().st_size > 0
+        for path in sorted(dest.parent.glob(f"{dest.stem}.*")):
+            if path.suffix not in (".part", ".ytdl") and path.stat().st_size > 0:
+                return str(path)
     except Exception as e:
         logger.warning(f"yt-dlp audio download failed for {video_id}: {e}")
-        return False
+    return None
 
 
 def extract_audio_track(video_path: str, out_mp3: str) -> str:

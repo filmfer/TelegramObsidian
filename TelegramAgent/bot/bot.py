@@ -46,7 +46,9 @@ from parsers.book_parser import (
 from parsers.audio_parser import (
     TranscriptionError,
     transcribe_audio,
-    transcribe_audio_long,
+    transcribe_audio_parts,
+    audio_duration_seconds,
+    video_part_seconds,
 )
 from parsers.search_parser import search_web
 from parsers.image_parser import vision_extract
@@ -59,20 +61,21 @@ from parsers.video_parser import (
     extract_audio_track,
     extract_youtube_id,
     fetch_youtube_metadata,
-    fetch_youtube_transcript,
+    fetch_youtube_cues,
     is_youtube_url,
 )
 from llm.analyzer import (
     BOOK_SYNTHESIS_PROMPT,
     CHAPTER_PROMPT,
     RESEARCH_PROMPT,
-    VIDEO_PROMPT,
     CATEGORIES,
     _parse_response,
     analyze_content,
 )
 from llm.provider import chat
 from llm import vault_qa
+from llm.video_summarizer import split_parts, summarize_video
+from parsers.youtube_gemini import transcribe_youtube
 from storage import note_index
 from llm.free_pool import AUTO_MODEL
 from llm.model_refresh import run_model_refresh
@@ -227,6 +230,9 @@ PENDING_QUEUE_TTL_HOURS = int(os.getenv("PENDING_QUEUE_TTL_HOURS", "24"))
 # Disk-warning cooldown (Task: low-disk alerts)
 _last_disk_alert: float = 0.0
 DISK_ALERT_SECONDS = DEFAULT_ALERT_MINUTES * 60
+# Long videos are transcribed and summarised part by part.
+VIDEO_TIMEOUT_SECONDS = 7200
+_videos_running: set = set()  # fingerprints being processed (jobs run in the background)
 
 
 def _wants_force(text: Optional[str]) -> bool:
@@ -1649,6 +1655,22 @@ async def find_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---- Video handling (#5) ----
 
+VIDEO_BUSY_TEXT = "⏳ I'm already working on this video — the note will arrive when it's done."
+
+
+def _once(key, coro):
+    """Mark ``key`` as running until ``coro`` ends."""
+    _videos_running.add(key)
+
+    async def run():
+        try:
+            return await coro
+        finally:
+            _videos_running.discard(key)
+
+    return run()
+
+
 async def _process_youtube(update, context, url):
     """YouTube link → free caption transcript → knowledge note with video info."""
     video_id = extract_youtube_id(url) or ""
@@ -1656,27 +1678,40 @@ async def _process_youtube(update, context, url):
     fingerprint = compute_url_fingerprint(url)
     if await _reject_duplicate(update, fingerprint, _wants_force(url)):
         return
+    if fingerprint in _videos_running:
+        await update.message.reply_text(VIDEO_BUSY_TEXT)
+        return
     status = StatusMessage(await update.message.reply_text("🎬 Fetching video transcript…"))
-    await run_with_deadline(
-        status, _youtube_job(update, context, url, video_id, detail, fingerprint, status)
+    job = _once(fingerprint, _youtube_job(update, context, url, video_id, detail, fingerprint, status))
+    context.application.create_task(
+        run_with_deadline(status, job, timeout=VIDEO_TIMEOUT_SECONDS), update=update
     )
 
 
 async def _youtube_job(update, context, url, video_id, detail, fingerprint, status):
     """Fetch transcript → summarize → write note (under deadline).
-    Free caption fallback chain: youtube-transcript-api → yt-dlp subtitles
-    → (last resort) download audio + local faster-whisper transcription.
+    Free chain: youtube-transcript-api → yt-dlp subtitles → Gemini on the link
+    itself → (last resort) download audio + Whisper transcription.
     """
-    meta, transcript = {}, None
+    meta, transcript, duration, part_seconds = {}, None, None, None
     if video_id:
         meta = await asyncio.to_thread(fetch_youtube_metadata, video_id)
         await status.update("🎬 Fetching video transcript…")
-        transcript = await asyncio.to_thread(fetch_youtube_transcript, video_id)
+        transcript = await asyncio.to_thread(fetch_youtube_cues, video_id)
 
-    # Layer 3 — no captions at all: pull the audio and transcribe it (free)
+    # Layer 3 — captions blocked or missing: Gemini reads the YouTube link itself
+    if not transcript and video_id:
+        await status.update("🎬 No captions available — transcribing with Gemini…")
+        found = await transcribe_youtube(video_id, status.update)
+        if found:
+            transcript, duration, part_seconds = found
+
+    # Layer 4 — pull the audio and transcribe it (works where YouTube allows downloads)
     if not transcript and video_id:
         await status.update("🎬 No captions found — transcribing audio…")
-        transcript = await _yt_audio_fallback(video_id)
+        audio = await _yt_audio_fallback(video_id, status.update)
+        if audio:
+            transcript, duration, part_seconds = audio
 
     if not transcript:
         await status.fail(
@@ -1696,12 +1731,11 @@ async def _youtube_job(update, context, url, video_id, detail, fingerprint, stat
             f"https://img.youtube.com/vi/{video_id}/hqdefault.jpg", video_id
         )
 
-    payload = (
-        f"Video URL: {url}\nTitle: {title}\nChannel: {author}\n\n"
-        f"Transcript:\n{transcript[:50000]}"
-    )
     try:
-        note_text, _ = await chat(VIDEO_PROMPT.format(categories=CATEGORIES), payload, max_tokens=6000)
+        note_dict = await summarize_video(
+            {"url": url, "title": title, "author": author},
+            split_parts(transcript, duration, part_seconds), CATEGORIES, status.update,
+        )
     except ProviderRateLimitError as e:
         logger.error(f"Rate Limit or Quota Exceeded on video summarization: {e}")
         await status.fail(await _quota_error_text(e))
@@ -1710,10 +1744,10 @@ async def _youtube_job(update, context, url, video_id, detail, fingerprint, stat
         logger.error(f"All providers failed: {[a.get('error') for a in e.attempts]}")
         await status.fail("All AI providers failed — run /models to check.")
         return
-    note_dict = _parse_response(note_text)
     if not note_dict:
         await status.fail("Video summarization failed.")
         return
+    parts_ok, parts_total = note_dict.pop("parts_ok"), note_dict.pop("parts_total")
 
     tags = note_dict.get("tags", [])
     if "video" not in tags:
@@ -1737,36 +1771,32 @@ async def _youtube_job(update, context, url, video_id, detail, fingerprint, stat
         await status.fail("Could not write to Obsidian vault.")
         return
     await arecord_processed(fingerprint, "video", url, note_path)
-    await status.update(f"🎬 Video note saved!\n📂 {note_path}\n📝 {note_dict.get('title')}")
+    done = f"\n{parts_ok} of {parts_total} parts summarized" if parts_total > 1 else ""
+    await status.update(f"🎬 Video note saved!\n📂 {note_path}\n📝 {note_dict.get('title')}{done}")
 
 
-async def _yt_audio_fallback(video_id: str) -> Optional[str]:
-    """Layer 3: download audio (yt-dlp) + transcribe ANY length.
+async def _yt_audio_fallback(video_id: str, progress_cb=None) -> Optional[tuple]:
+    """Layer 3: download audio (yt-dlp) + transcribe ANY length, in parts.
 
-    `transcribe_audio_long` handles the split: files ≤ ~24MB go to Groq in
-    one call, larger files are segmented (15-min, `AUDIO_SEGMENT_SECONDS`)
-    with ffmpeg, transcribed per segment (Groq → local fallback) and merged.
+    Returns (cues, duration_seconds or None, part_seconds), or None on failure.
     """
-    import tempfile
-
     proxy = os.getenv("YOUTUBE_PROXY_URL") or None
     with tempfile.TemporaryDirectory() as tmp:
-        mp3 = str(Path(tmp) / "audio.mp3")
-        ok = await asyncio.to_thread(download_youtube_audio, video_id, mp3, proxy)
-        if not ok:
+        audio = await asyncio.to_thread(
+            download_youtube_audio, video_id, str(Path(tmp) / "audio.mp3"), proxy
+        )
+        if not audio:
             logger.warning(f"yt-dlp audio download failed for {video_id}")
             return None
-        # yt-dlp may keep the native container extension (m4a/webm/opus)
-        for ext in (".mp3", ".m4a", ".webm", ".opus", ".oga", ".mkv"):
-            p = Path(tmp) / f"audio{ext}"
-            if p.is_file():
-                mp3 = str(p)
-                break
+        duration = await asyncio.to_thread(audio_duration_seconds, audio)
         try:
-            return await transcribe_audio_long(mp3)
+            part_seconds = video_part_seconds(Path(audio).stat().st_size, duration)
+            cues = await transcribe_audio_parts(
+                audio, progress_cb=progress_cb, part_seconds=part_seconds)
         except TranscriptionError as e:
             logger.error(f"Long-audio transcription failed for {video_id}: {e}")
             return None
+        return cues, duration or None, part_seconds
 
 
 async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1782,13 +1812,20 @@ async def handle_video(update: Update, context: ContextTypes.DEFAULT_TYPE):
     size_mb = (video.file_size or 0) / (1024 * 1024)
     if size_mb > 20:
         await update.message.reply_text(
-            f"❌ This video is {size_mb:.0f}MB — Telegram's Bot API only allows downloads up to 20MB.\n"
-            "Tip: compress it, or send a platform link (YouTube etc.) instead."
+            f"❌ This video is {size_mb:.0f}MB — Telegram only lets bots download files up to 20MB.\n"
+            "Tip: send a YouTube link (any length), or send it in pieces under 20 MB."
         )
         return
 
     status = StatusMessage(await update.message.reply_text("🎬 Downloading & extracting audio track…"))
-    await run_with_deadline(status, _video_job(update, context, video, status))
+    key = getattr(video, "file_unique_id", None) or video.file_id
+    if key in _videos_running:
+        await status.update(VIDEO_BUSY_TEXT)
+        return
+    job = _once(key, _video_job(update, context, video, status))
+    context.application.create_task(
+        run_with_deadline(status, job, timeout=VIDEO_TIMEOUT_SECONDS), update=update
+    )
 
 
 async def _video_job(update, context, video, status):
@@ -1806,24 +1843,57 @@ async def _video_job(update, context, video, status):
         except RuntimeError as e:
             await status.fail(str(e))
             return
+        duration = await asyncio.to_thread(audio_duration_seconds, out_mp3)
+        # The size limit counts for the video file itself, not its smaller audio track.
+        part_seconds = video_part_seconds(Path(local_path).stat().st_size, duration)
         try:
-            transcript = await transcribe_audio_long(
-                out_mp3,
-                progress_cb=status.update,
-            )
+            transcript = await transcribe_audio_parts(
+                out_mp3, progress_cb=status.update, part_seconds=part_seconds)
         except TranscriptionError as e:
             await status.fail(f"Transcription failed: {redact(e)}")
             return
 
     detail = derive_detail_level(caption) if caption else context.user_data.get("detail_level", "detailed")
+    name = Path(local_path).name
+    title = getattr(video, "file_name", None) or "Telegram video"
 
     await status.update("🧠 Summarizing video content…")
-    await analyze_and_save(
-        update, context, transcript[:40000], detail,
-        source=f"telegram-video::{Path(local_path).name}",
-        source_type="video",
-        source_kind="document",
+    try:
+        note_dict = await summarize_video(
+            {"title": title, "author": ""},
+            split_parts(transcript, duration or None, part_seconds), CATEGORIES, status.update,
+        )
+    except ProviderRateLimitError as e:
+        logger.error(f"Rate Limit or Quota Exceeded on video summarization: {e}")
+        await status.fail(await _quota_error_text(e))
+        return
+    except AllProvidersFailedError as e:
+        logger.error(f"All providers failed: {[a.get('error') for a in e.attempts]}")
+        await status.fail("All AI providers failed — run /models to check.")
+        return
+    if not note_dict:
+        await status.fail("Video summarization failed.")
+        return
+    parts_ok, parts_total = note_dict.pop("parts_ok"), note_dict.pop("parts_total")
+
+    tags = note_dict.get("tags", [])
+    if "video" not in tags:
+        tags.insert(0, "video")
+    source = f"telegram-video::{name}"
+    note_dict.update(
+        {"tags": tags, "source": source, "source_type": "video", "detail_level": detail}
     )
+    note_path = write_note_to_vault(note_dict)
+    if not note_path:
+        await status.fail("Could not write to Obsidian vault.")
+        return
+    await arecord_processed(fingerprint, "video", source, note_path)
+    message = f"🎬 Video note saved!\n📂 {note_path}\n📝 {note_dict.get('title')}"
+    if low_disk(VAULT_PATH):
+        message += f"\n⚠️ Disk space low: {format_disk(VAULT_PATH)}"
+    if parts_total > 1:
+        message += f"\n{parts_ok} of {parts_total} parts summarized"
+    await status.update(message)
 
 
 # ---- Helpers ----

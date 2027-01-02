@@ -47,8 +47,8 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 | 🔗 Links (`https://…`) | 3-layer scraping chain, SSRF-safe, `og:image` thumbnail |
 | 🧵 X/Twitter threads | Free fxtwitter API → author self-reply thread **+ author's external links fetched and merged** → one note (fallback: generic chain) |
 | 🖼️ Social posts with images (carousels) | Every image of the post is downloaded (max `SOCIAL_MAX_IMAGES`), its text read (vision → OCR per chunk) and added to the note under *Text from the post's images* (full text also under `## Image text`); the images are attached as a gallery; the reply says "X of N images read" and how many failed. See *Social posts* below. |
-| 🎬 YouTube / video links | Caption transcript (manual → auto-generated → auto-translated; any URL format incl. `m.`/`music.`/`shorts`/`embed`/`live` and `?si=` params) → summary note with video info + thumbnail |
-| 🎥 Uploaded videos (≤20MB) | Size pre-checked against the Bot API limit → ffmpeg extracts audio → Whisper → summary note |
+| 🎬 YouTube / video links | Caption transcript (manual → auto-generated → auto-translated; any URL format incl. `m.`/`music.`/`shorts`/`embed`/`live` and `?si=` params); where YouTube blocks captions (most servers), Gemini transcribes the public link directly (`GEMINI_API_KEY`) → summary note with video info + thumbnail; videos over `VIDEO_PART_MINUTES` are summarised part by part into one note with the full transcript |
+| 🎥 Uploaded videos (≤20MB) | Size pre-checked against the Bot API limit → ffmpeg extracts audio → Whisper → summary note; long or large videos (`VIDEO_PART_MINUTES` / `VIDEO_PART_MAX_MB`) is processed in parts into one note |
 | 📖 E-books: `EPUB · MOBI · AZW/AZW3/AZW4 · DJVU · FB2 · LIT · PDF` | Real chapters detected (EPUB/FB2 TOC, PDF headings) → detailed per-chapter summaries → multi-page study note + the complete book saved as Markdown (background, live progress) |
 | 📧 Email files (`.eml`) | Parsed → knowledge note |
 | 💭 Plain text | Queued → `/text` merges into one structured note |
@@ -301,6 +301,8 @@ cd TelegramAgent/bot && docker compose up -d --build
 | `LLM_FREE_POOL_MAX` | `10` | max free models tried per request |
 | `LLM_INTERACTIVE_MAX_WAIT` | `60` | seconds a note waits for a per-minute rate limit to reset |
 | `LLM_RATE_LIMIT_COOLDOWN` / `LLM_QUOTA_COOLDOWN` | `60` / `3600` | how long a rate-limited / quota-exhausted model is skipped |
+| `VIDEO_PART_MINUTES` | `20` | longest part of a long video (each part transcribed and summarised separately, one note) |
+| `VIDEO_PART_MAX_MB` | `15` | media files bigger than this are also split into parts |
 | `BOOK_CHUNK_CHARS` | `12000` | chapter text per LLM call (long chapters → parts; auto-halved on size errors) |
 | `BOOK_CHAPTER_MAX_TOKENS` | `1800` | output budget per chapter part |
 | `BOOK_MAX_WAIT_SECONDS` | `180` | per-chapter wait for rate limits before it counts as failed |
