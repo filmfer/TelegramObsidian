@@ -1,5 +1,6 @@
 """Telegram → Gemini → Obsidian Knowledge Agent."""
 import asyncio
+import filecmp
 import hashlib
 import json
 import logging
@@ -116,7 +117,7 @@ from storage.book_progress import (
     save_progress,
 )
 from storage.vault_writer import (
-    derive_detail_level,
+    match_detail_level,
     get_vault_root,
     warn_if_not_mountpoint,
     write_note_to_vault,
@@ -268,6 +269,11 @@ def _detail_level(update, default: str) -> str:
     return (get_detail_level(chat.id) if chat else None) or default
 
 
+def _caption_detail(update, caption: Optional[str], default: str = "detailed") -> str:
+    """The level named in the caption, else the chat's /detail choice, else the default."""
+    return match_detail_level(caption) or _detail_level(update, default)
+
+
 def _blocking(name: str, fn, *args):
     """Run fn in a thread. A call still stuck on the mount is joined, not repeated,
     so hung threads can't pile up and starve the bot."""
@@ -279,8 +285,19 @@ def _blocking(name: str, fn, *args):
 
 
 async def _owner_only(update) -> bool:
-    """False (after saying so) outside the owner chat."""
-    if TELEGRAM_CHAT_ID is None or update.effective_chat.id == TELEGRAM_CHAT_ID:
+    """False (after saying so) outside the owner chat.
+
+    Without TELEGRAM_CHAT_ID the owner is the only allowed user; with several
+    allowed users nobody can be told apart, so the command is refused.
+    """
+    owner = TELEGRAM_CHAT_ID
+    if owner is None and len(ALLOWED_IDS) == 1:
+        owner = next(iter(ALLOWED_IDS))
+    if owner is None:
+        await _msg(update).reply_text(
+            "This command is only for the owner: set TELEGRAM_CHAT_ID in .env first.")
+        return False
+    if update.effective_chat.id == owner:
         return True
     await _msg(update).reply_text("This command is not available in this chat.")
     return False
@@ -419,7 +436,9 @@ async def _status_report(chat_id: int) -> str:
             note = " (still filling — the first indexing pass has not finished)"
         elif _last_index_sync.get("errors"):
             note = " (the last indexing pass could not read everything)"
-        add(True, f"Searchable notes: {index[0]}{note}")
+        failed = bool(_last_index_sync and _last_index_sync.get("errors"))
+        add(not failed, f"Searchable notes: {index[0]}{note}",
+            "Some notes may be missing from /ask and /find — check the bot's logs.")
 
     if queue[1]:
         add(False, f"Queue: {queue[1]}", "The bot's own database has a problem — check its logs.")
@@ -441,8 +460,11 @@ async def _status_report(chat_id: int) -> str:
         add(not found, f"Risky folders in the vault: {found or 'none'}",
             "Those folders are synced to Google Drive and may hold passwords — move them out.")
 
-    current = "?" if model[1] else ("Auto" if model[0] == AUTO_MODEL else model[0])
-    lines.append(f"🤖 AI model: {current} · last answer from: {HEALTH.last_ok or 'none since restart'}")
+    if model[1]:
+        add(False, f"AI model: {model[1]}", "Run /models to check the AI providers.")
+    else:
+        current = "Auto" if model[0] == AUTO_MODEL else model[0]
+        lines.append(f"🤖 AI model: {current} · last answer from: {HEALTH.last_ok or 'none since restart'}")
 
     problems = sum(line.startswith("❌") for line in lines)
     verdict = f"⚠️ {problems} problem(s)" if problems else "✅ All good"
@@ -613,11 +635,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     caption = update.message.caption
-    detail_level = (
-        derive_detail_level(caption)
-        if caption
-        else _detail_level(update, "detailed")
-    )
+    detail_level = _caption_detail(update, caption)
 
     # --- MIME routing: audio/image files sent as documents go to the right pipeline ---
     mime = (update.message.document.mime_type or "").lower()
@@ -672,7 +690,6 @@ async def _queue_document_as_voice(update, context):
     # Caption /audio → transcribe & create the note immediately (like /image).
     if caption.lower().lstrip("/").startswith(("audio", "voice")):
         item = {
-            "id": 0,
             "content": _staging_content(str(local_path), getattr(media, "file_id", "")),
             "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
@@ -705,11 +722,7 @@ async def _document_image_job(update, context, document, status):
             if await _reject_duplicate(update, fingerprint, force):
                 return
             attachment_rel = _save_attachment(local_path)
-            detail = (
-                derive_detail_level(update.message.caption)
-                if update.message.caption
-                else "detailed"
-            )
+            detail = _caption_detail(update, update.message.caption)
             extracted = await vision_extract([str(local_path)])
         except Exception as e:
             logger.error("Image processing failed: %s", e, exc_info=True)
@@ -958,6 +971,8 @@ async def _process_queue(kind: str, update, context, now: Optional[dict] = None)
         start = (f"📝 Creating your note from {len(items)} messages…" if kind == "text"
                  else f"🎙️ Transcribing {len(items)} audio(s)…")
     else:
+        # Queued first, so a crash while it is processed can't lose the audio.
+        now["id"] = await asyncio.to_thread(pending_add, chat_id, kind, now["content"])
         items, start = [now], "🎙️ Transcribing audio…"
     status = StatusMessage(await message.reply_text(start))
     logger.info("Queue[%s] chat=%s: processing %d item(s) (ids=%s)",
@@ -981,11 +996,7 @@ async def _process_queue(kind: str, update, context, now: Optional[dict] = None)
     saved = result is True or result == "duplicate"
     done = [it for it in items if saved and not it.get("failed")]
     keep = [it for it in items if it not in done]
-    if now is None:
-        await asyncio.to_thread(pending_delete, [it["id"] for it in done])
-    else:  # never queued so far: queue it now, or the audio would be lost
-        for it in keep:
-            await asyncio.to_thread(pending_add, chat_id, kind, it["content"])
+    await asyncio.to_thread(pending_delete, [it["id"] for it in done])
     logger.info("Queue[%s] chat=%s: removed %d, kept %d (outcome=%r)",
                 kind, chat_id, len(done), len(keep), "timeout" if result is TIMEOUT else result)
     if keep:
@@ -1174,24 +1185,26 @@ async def organize_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.update(text + "\n\n(could not show confirmation buttons — cancelled)")
 
 
+_organize_lock = asyncio.Lock()
+
+
 async def organize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Apply or cancel the stored merge plan."""
     query = update.callback_query
     await query.answer()
-    plan = context.user_data.get("organize_plan")
+    plan = context.user_data.pop("organize_plan", None)  # one press only: it runs unblocked
     if not plan:
         await query.edit_message_text("⌛ The proposal expired — run /organize again.")
         return
     if query.data == "org:no":
-        context.user_data.pop("organize_plan", None)
         await query.edit_message_text("❌ Cancelled — nothing was moved.")
         return
 
     await query.edit_message_text(
         "🧹 Moving notes slowly (Google Drive rate limits)… this can take a few minutes."
     )
-    report = await asyncio.to_thread(apply_merge_report, VAULT_PATH, plan)
-    context.user_data.pop("organize_plan", None)
+    async with _organize_lock:  # never two runs at once on the same folders
+        report = await asyncio.to_thread(apply_merge_report, VAULT_PATH, plan)
     lines = [f"✅ Organized: {report.moved} notes moved."]
     if report.aborted:
         lines[0] = f"⚠️ Stopped after repeated errors: {report.moved} notes moved."
@@ -1200,8 +1213,11 @@ async def organize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         lines.append(f"{report.remaining} notes left — run /organize again to continue.")
     if report.failed and not report.aborted:
         lines.append(f"{report.failed} notes could not be moved (see logs).")
-    lines.append("Old categories kept as tags. Undo list saved on the server"
-                 + (f": {report.journal}" if report.journal else "."))
+    lines.append("Old categories kept as tags.")
+    if report.journal:
+        lines.append(f"Undo list saved on the server: {report.journal}")
+    elif report.moved:
+        lines.append("⚠️ The undo list could not be saved completely — check the logs.")
     await query.edit_message_text("\n".join(lines))
 
 
@@ -1347,7 +1363,6 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # (unified with /image-style captions; voice note and audio file alike).
     if caption.lower().lstrip("/").startswith(("audio", "voice")):
         item = {
-            "id": 0,
             "content": _staging_content(str(local_path), getattr(media, "file_id", "")),
             "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
@@ -1772,7 +1787,7 @@ async def _video_job(update, context, video, status):
             await status.fail(f"Transcription failed: {redact(e)}")
             return
 
-    detail = derive_detail_level(caption) if caption else _detail_level(update, "detailed")
+    detail = _caption_detail(update, caption)
     name = Path(local_path).name
     title = getattr(video, "file_name", None) or "Telegram video"
 
@@ -1822,7 +1837,7 @@ def _save_attachment(local_path: str):
     try:
         src = Path(local_path)
         dest = ATTACHMENTS_DIR / src.name
-        if dest.exists() and dest.stat().st_size != src.stat().st_size:
+        if dest.exists() and not filecmp.cmp(src, dest, shallow=False):
             dest = dest.with_name(f"{src.stem}-{time.time_ns()}{src.suffix}")  # keep both files
         shutil.copy2(src, dest)
         return str(dest.relative_to(VAULT_PATH))
@@ -2460,7 +2475,8 @@ def main():
     # propagation for unauthorized senders.
     app.add_handler(TypeHandler(Update, make_guard(ALLOWED_IDS)), group=-1)
     register_commands(app)
-    app.add_handler(CallbackQueryHandler(organize_callback, pattern=r"^org:(yes|no)$"))
+    app.add_handler(CallbackQueryHandler(
+        organize_callback, pattern=r"^org:(yes|no)$", block=False))  # takes minutes
     app.add_handler(CallbackQueryHandler(detail_callback, pattern=r"^det:"))
     app.add_handler(CallbackQueryHandler(queue_callback, pattern=r"^que:"))
     app.add_handler(CallbackQueryHandler(model_choice_callback, pattern=r"^swm:(auto|[0-9a-f]+)$"))
@@ -2794,7 +2810,7 @@ async def _photo_job(update, context, messages, status, caption: str = ""):
         # (which also feeds analyze_and_save). Saving here as well would copy
         # the same file twice and leave an orphan in 90_Attachments when the
         # handwritten route (which embeds no attachment) returns early.
-        detail = derive_detail_level(caption) if caption else "detailed"
+        detail = _caption_detail(update, caption)
         if image_cmd:
             detail = "detailed"
 

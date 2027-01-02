@@ -131,6 +131,26 @@ def mirror_content(note_rel: str, content: str) -> Optional[str]:
     return dest.relative_to(export_root()).as_posix()
 
 
+def mirror_move(old_rel: str, new_rel: str) -> None:
+    """Follow a vault move in the export: drop the old note, or move the old folder.
+
+    For a note, call it only once the copy at ``new_rel`` is written. Never raises.
+    """
+    old, new = _safe_export_dest(old_rel), _safe_export_dest(new_rel)
+    if old is None or new is None or old == new:
+        return
+    try:
+        if old.is_dir():
+            shutil.copytree(old, new, dirs_exist_ok=True)
+            shutil.rmtree(old)
+        elif old.is_file() and new.is_file():
+            old.unlink()
+        if old.parent != export_root() and old.parent.is_dir() and not any(old.parent.iterdir()):
+            old.parent.rmdir()
+    except OSError as e:
+        logger.warning("Emergency export could not follow %s -> %s: %s", old_rel, new_rel, e)
+
+
 def save_fallback(note_rel: str, content: str) -> Optional[str]:
     """Write a note straight into the export root when the vault write failed.
 
