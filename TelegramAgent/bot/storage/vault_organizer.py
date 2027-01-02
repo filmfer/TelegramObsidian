@@ -24,14 +24,13 @@ import itertools
 import json
 import logging
 import os
-import shutil
 import stat
 import tempfile
 import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import yaml
 
@@ -338,15 +337,15 @@ def _write_unique(
     text: str,
     vault: Path,
     pending: _Pending,
-    prior: Optional[Dict[str, str]],
+    prior: Optional[Dict[str, Any]],
 ) -> Path:
     """Write ``text`` under a free name in ``dst_dir``; never merges another note.
 
-    An existing file is reused only when ``prior`` proves it was left by an
-    earlier interrupted attempt of this same note (complete or partial prefix).
+    An existing file is reused only when ``prior`` proves that an earlier
+    interrupted attempt of this same note created it (not just planned to).
     """
     src_rel = note.relative_to(vault).as_posix()
-    if prior and prior.get("kind") == "note":
+    if prior and prior.get("kind") == "note" and prior.get("created"):
         reused = _try_reuse_own(vault / prior["dest"], text, pending, src_rel)
         if reused is not None:
             return reused
@@ -364,6 +363,7 @@ def _write_unique(
             continue
         try:
             with fh:
+                pending.record(src_rel, dest.relative_to(vault).as_posix(), "note", created=True)
                 fh.write(text)
             return dest
         except OSError:
@@ -536,10 +536,16 @@ def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> Mer
                 )
                 continue
             old_rel, new_rel = (p.relative_to(vault).as_posix() for p in (sub, dest))
-            pending.record(old_rel, new_rel, "folder")
-            journal.add(f"{old_rel}/", f"{new_rel}/")
             try:
-                shutil.move(str(sub), str(dest))
+                pending.record(old_rel, new_rel, "folder")
+                journal.add(f"{old_rel}/", f"{new_rel}/")
+            except OSError as e:
+                pending.remove(old_rel)
+                _fail(f"recording the move of sub-folder {old_rel}", e)
+                continue
+            try:
+                # Not shutil.move: its copy fallback can leave half a folder behind.
+                os.rename(sub, dest)
             except OSError as e:
                 if _exists_on_mount(sub):
                     journal.drop_last()
@@ -575,18 +581,22 @@ class _Pending:
     Tracks moves that have started so an interrupted write can be resumed
     without merging unrelated notes, and a failed or interrupted export update
     can be retried on the next run. Entries of other vaults are kept untouched.
+    ``record`` raises OSError when the entry can't be saved, so no move starts
+    without it; a failed ``remove`` is only logged (a leftover entry is harmless).
     """
 
     def __init__(self, vault: Path) -> None:
         self._vault = str(vault)
         self._path = _journal_dir() / "pending.json"
 
-    def _load(self) -> List[Dict[str, str]]:
+    def _load(self, strict: bool = False) -> List[Dict[str, Any]]:
         try:
             raw = self._path.read_text(encoding="utf-8")
         except FileNotFoundError:
             return []
         except OSError as e:
+            if strict:
+                raise
             logger.warning(f"Could not read pending moves {self._path}: {e}")
             return []
         try:
@@ -597,7 +607,7 @@ class _Pending:
         if not isinstance(data, list):
             logger.warning(f"Corrupt pending moves {self._path}: expected list")
             return []
-        entries: List[Dict[str, str]] = []
+        entries: List[Dict[str, Any]] = []
         for item in data:
             if (
                 isinstance(item, dict)
@@ -611,43 +621,41 @@ class _Pending:
                     "src": item["src"],
                     "dest": item["dest"],
                     "kind": item["kind"],
+                    "created": item.get("created") is True,
                 })
             else:
                 logger.warning(f"Ignoring malformed pending entry in {self._path}")
         return entries
 
-    def _save(self, entries: List[Dict[str, str]]) -> None:
+    def _save(self, entries: List[Dict[str, Any]]) -> None:
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".pending-", suffix=".tmp", dir=self._path.parent
+        )
+        tmp = Path(tmp_name)
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            fd, tmp_name = tempfile.mkstemp(
-                prefix=".pending-", suffix=".tmp", dir=self._path.parent
-            )
-            tmp = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                json.dump(entries, fh, indent=2)
+            os.replace(tmp, self._path)
+        except BaseException:
             try:
-                with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                    json.dump(entries, fh, indent=2)
-                os.replace(tmp, self._path)
-            except BaseException:
-                try:
-                    tmp.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                raise
-        except OSError as e:
-            logger.warning(f"Could not write pending moves {self._path}: {e}")
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
-    def entries(self) -> List[Dict[str, str]]:
+    def entries(self) -> List[Dict[str, Any]]:
         return [e for e in self._load() if e["vault"] == self._vault]
 
-    def find(self, src: str) -> Optional[Dict[str, str]]:
+    def find(self, src: str) -> Optional[Dict[str, Any]]:
         for entry in self._load():
             if entry["vault"] == self._vault and entry["src"] == src:
                 return entry
         return None
 
-    def record(self, src: str, dest: str, kind: str) -> None:
+    def record(self, src: str, dest: str, kind: str, created: bool = False) -> None:
         all_entries = [
-            e for e in self._load()
+            e for e in self._load(strict=True)
             if not (e["vault"] == self._vault and e["src"] == src)
         ]
         all_entries.append({
@@ -655,6 +663,7 @@ class _Pending:
             "src": src,
             "dest": dest,
             "kind": kind,
+            "created": created,
         })
         self._save(all_entries)
 
@@ -665,7 +674,10 @@ class _Pending:
             if not (e["vault"] == self._vault and e["src"] == src)
         ]
         if len(kept) != len(all_entries):
-            self._save(kept)
+            try:
+                self._save(kept)
+            except OSError as e:
+                logger.warning(f"Could not write pending moves {self._path}: {e}")
 
 
 class _Journal:
@@ -700,18 +712,22 @@ class _Journal:
         raise AssertionError("unreachable")
 
     def add(self, src: str, dest: str) -> None:
-        self._count += 1
+        """Append one row; raises OSError when it can't be saved (don't move then)."""
         self._prev_size = None
+        if self._path is None:
+            self._path = self._create()
+        size_before = self._path.stat().st_size
         try:
-            if self._path is None:
-                self._path = self._create()
-            size_before = self._path.stat().st_size
             with self._path.open("a", encoding="utf-8") as fh:
                 fh.write(f"{src}\t{dest}\n")
-            self._prev_size = size_before
-        except OSError as e:
-            self._complete = False
-            logger.warning(f"Could not journal {src} -> {dest}: {e}")
+        except OSError:
+            try:
+                os.truncate(self._path, size_before)  # no half row before the next one
+            except OSError as e:
+                logger.warning(f"Could not revert a partial journal row: {e}")
+            raise
+        self._count += 1
+        self._prev_size = size_before
 
     def drop_last(self) -> None:
         """Take back the last added row when a move did not actually happen."""

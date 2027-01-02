@@ -272,7 +272,10 @@ with tempfile.TemporaryDirectory() as td:
     os.environ["ORGANIZE_JOURNAL_DIR"] = str(blocker / "journal")
     r = apply_merge_report(str(v), PLAN)
     os.environ["ORGANIZE_JOURNAL_DIR"] = good_dir
-    check("Unwritable undo list is reported as missing", r.moved == 1 and r.journal is None)
+    check("Nothing moves while the undo list can't be saved",
+          r.moved == 0 and r.failed == 1 and r.journal is None
+          and (v / "OddStuff" / "o0.md").is_file()
+          and not list((v / "Finance").glob("o0*.md")))
 
 # ---- PR #17 review: no incomplete notes, no lost export copies ----
 with tempfile.TemporaryDirectory() as td:
@@ -572,6 +575,73 @@ with tempfile.TemporaryDirectory() as td:
     after = json.loads(PENDING_FILE.read_text(encoding="utf-8"))
     check("Recovery on missing, empty, or non-dir vault root keeps pending entries",
           res == [0, 0, 0] and after == seed)
+
+# ---- PR #19 review ----
+
+# (1) Undo row can't be written: the source stays, and the next run finishes the same move.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    orig_add = vo._Journal.add
+
+    def _no_row(self, src, dest):
+        raise OSError(28, "No space left on device")
+
+    vo._Journal.add = _no_row
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        vo._Journal.add = orig_add
+    kept = (v / "OddStuff" / "o0.md").is_file()
+    r2 = apply_merge_report(str(v), PLAN)
+    check("A move without an undo row does not happen and is resumed later",
+          r1.moved == 0 and r1.failed == 1 and kept and r2.moved == 1
+          and [p.name for p in (v / "Finance").glob("o0*.md")] == ["o0.md"])
+
+# (2) Crash before the destination was created: a file that appears there later is not ours.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    orig_open = Path.open
+
+    def _crash_before_create(self, mode="r", *a, **k):
+        if mode == "x" and str(self).startswith(str(v)):
+            raise KeyboardInterrupt
+        return orig_open(self, mode, *a, **k)
+
+    Path.open = _crash_before_create  # type: ignore[method-assign]
+    try:
+        apply_merge_report(str(v), PLAN)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        Path.open = orig_open  # type: ignore[method-assign]
+    planned = len(_pending_for(v)) == 1
+    (v / "Finance" / "o0.md").write_text(retagged[:10], encoding="utf-8")
+    r = apply_merge_report(str(v), PLAN)
+    check("A file made by someone else at a planned destination is not overwritten",
+          planned and r.moved == 1
+          and (v / "Finance" / "o0.md").read_text(encoding="utf-8") == retagged[:10]
+          and (v / "Finance" / "o0-moved.md").read_text(encoding="utf-8") == retagged)
+
+# (3) A failed sub-folder move leaves no partial copy, and the next run moves it.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 0)
+    (v / "OddStuff" / "Sub").mkdir()
+    (v / "OddStuff" / "Sub" / "s.md").write_text(ODD_NOTE, encoding="utf-8")
+    orig_rename = os.rename
+
+    def _fail_rename(*a, **k):
+        raise OSError(5, "Input/output error")
+
+    os.rename = _fail_rename
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        os.rename = orig_rename
+    untouched = (v / "OddStuff" / "Sub" / "s.md").is_file() and not (v / "Finance" / "Sub").exists()
+    apply_merge_report(str(v), PLAN)
+    check("A failed sub-folder move leaves no partial copy and is retried",
+          r1.failed == 1 and untouched and (v / "Finance" / "Sub" / "s.md").is_file()
+          and not (v / "OddStuff" / "Sub").exists())
 
 suggest = make_keyword_suggester()
 check("Keyword suggester no match → None", suggest("MiscNotes", ["AI", "Programming"]) is None)

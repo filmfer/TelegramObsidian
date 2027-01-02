@@ -248,6 +248,7 @@ STAGING_DIR = Path(os.getenv("STAGING_DIR", "data/staging"))
 PENDING_QUEUE_TTL_HOURS = int(os.getenv("PENDING_QUEUE_TTL_HOURS", "24"))
 _QUEUE_BUSY: set[int] = set()  # pending_items ids currently being processed
 _QUEUE_LOCK = asyncio.Lock()
+_QUEUE_CLEAR_ASKED: dict[int, tuple[int, frozenset[int]]] = {}  # chat -> (last id, ids) in the open "Delete?" question
 # Disk-warning cooldown (Task: low-disk alerts)
 _last_disk_alert: float = 0.0
 DISK_ALERT_SECONDS = DEFAULT_ALERT_MINUTES * 60
@@ -371,14 +372,19 @@ def _write_probe() -> None:
     probe.unlink()
 
 
+def _expire_queue() -> None:
+    """Drop queued items past their limit, never one that is being processed."""
+    pending_expire(PENDING_QUEUE_TTL_HOURS, keep=tuple(_QUEUE_BUSY))
+
+
 def _queue_count(chat_id: int, kind: str) -> int:
     """Current number of non-expired queued items of `kind` for this chat."""
-    pending_expire(PENDING_QUEUE_TTL_HOURS)
+    _expire_queue()
     return len(pending_list(chat_id, kind))
 
 
 def _queue_counts(chat_id: int) -> tuple:
-    pending_expire(PENDING_QUEUE_TTL_HOURS)
+    _expire_queue()
     return len(pending_list(chat_id, "text")), len(pending_list(chat_id, "voice"))
 
 
@@ -998,7 +1004,7 @@ async def _process_queue(
     chat_id = update.effective_chat.id
     if now is None:
         async with _QUEUE_LOCK:
-            await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
+            await asyncio.to_thread(_expire_queue)
             all_items = await asyncio.to_thread(pending_list, chat_id, kind)
             items = [it for it in all_items if it["id"] not in _QUEUE_BUSY]
             if items:
@@ -1150,7 +1156,7 @@ def _queue_view(texts: list, voices: list) -> tuple:
 
 
 async def _queued(chat_id: int) -> tuple:
-    await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
+    await asyncio.to_thread(_expire_queue)
     return (await asyncio.to_thread(pending_list, chat_id, "text"),
             await asyncio.to_thread(pending_list, chat_id, "voice"))
 
@@ -1182,7 +1188,9 @@ async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         if not (free_texts or free_voices):
             await query.edit_message_text("⏳ Those queued messages are already being processed.")
             return
-        last = max(it["id"] for it in free_texts + free_voices)  # later arrivals survive
+        ids = frozenset(it["id"] for it in free_texts + free_voices)
+        last = max(ids)
+        _QUEUE_CLEAR_ASKED[chat_id] = (last, ids)  # "Yes" deletes these and nothing else
         await query.edit_message_text(
             f"Delete {len(free_texts)} text message(s) and {len(free_voices)} audio(s) from the queue?",
             reply_markup=InlineKeyboardMarkup([[
@@ -1191,10 +1199,14 @@ async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             ]]),
         )
     elif action == "yes" and arg.isdigit():
-        cutoff = int(arg)
+        last, ids = _QUEUE_CLEAR_ASKED.get(chat_id, (None, frozenset()))
+        if last != int(arg):  # bot restarted, or a newer question replaced this one
+            await query.edit_message_text("⌛ This question expired — open /queue again.")
+            return
+        del _QUEUE_CLEAR_ASKED[chat_id]
         async with _QUEUE_LOCK:
             texts, voices = await _queued(chat_id)
-            candidates = [it for it in texts + voices if it["id"] <= cutoff]
+            candidates = [it for it in texts + voices if it["id"] in ids]
             gone = [it for it in candidates if it["id"] not in _QUEUE_BUSY]
             kept = len(candidates) - len(gone)
             await asyncio.to_thread(pending_delete, [it["id"] for it in gone])
@@ -1224,8 +1236,10 @@ async def organize_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Merge sparse category folders. '/organize preview' only shows the plan."""
     preview = bool(context.args) and context.args[0].lower() == "preview"
     status = StatusMessage(await update.message.reply_text("🧹 Analyzing vault categories…"))
-    if not preview and not _organize_lock.locked():
+    if not preview:
         # Here too: an interrupted last move leaves nothing to merge, so no run would retry it.
+        if _organize_lock.locked():
+            await status.update("🧹 Waiting for the /organize already running…")
         async with _organize_lock:
             await asyncio.to_thread(finish_pending_moves, VAULT_PATH)
     try:

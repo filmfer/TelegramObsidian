@@ -9,10 +9,12 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from storage import dedup_store  # noqa: E402
 from storage.dedup_store import (  # noqa: E402
     check_duplicate,
     compute_file_fingerprint,
@@ -20,6 +22,7 @@ from storage.dedup_store import (  # noqa: E402
     compute_url_fingerprint,
     init_db,
     pending_add,
+    pending_expire,
     pending_clear,
     pending_list,
     record_processed,
@@ -89,6 +92,17 @@ items = pending_list(123, "text")
 check("Pending queue scoped per chat", len(items) == 2 and items[0]["content"] == "note one")
 check("pending_clear removes only the chat's items", pending_clear(123, "text") == 2)
 check("Queue empty after clear", pending_list(123, "text") == [])
+
+# Expiry is exact to the second, and spares the ids being processed.
+ids = [pending_add(123, "text", t) for t in ("expired", "busy", "fresh")]
+with dedup_store._connect() as conn:
+    for item_id, age in zip(ids, (timedelta(hours=1, seconds=5), timedelta(hours=1, seconds=5),
+                                  timedelta(minutes=59))):
+        conn.execute("UPDATE pending_items SET received_at = ? WHERE id = ?",
+                     ((datetime.now() - age).isoformat(timespec="seconds"), item_id))
+pending_expire(1, keep=[ids[1]])
+check("Expiry drops items just past the limit but not busy or fresh ones",
+      [i["content"] for i in pending_list(123, "text")] == ["busy", "fresh"])
 
 print("\n🎉 ALL DEDUP TESTS PASSED" if failures == 0 else f"\n💥 {failures} FAILURES")
 sys.exit(1 if failures else 0)

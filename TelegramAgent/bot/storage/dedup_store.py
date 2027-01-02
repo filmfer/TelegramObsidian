@@ -18,7 +18,7 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
@@ -225,12 +225,19 @@ def pending_delete(ids: List[int]) -> int:
         return cur.rowcount or 0
 
 
-def pending_expire(ttl_hours: int) -> int:
-    """Drop queued items older than ttl_hours; returns rows removed."""
+def pending_expire(ttl_hours: int, keep: Iterable[int] = ()) -> int:
+    """Drop queued items older than ttl_hours, except the ids in ``keep``.
+
+    Returns rows removed. The cutoff uses the same clock and text format as
+    pending_add, because the two are compared as strings.
+    """
+    cutoff = (datetime.now() - timedelta(hours=int(ttl_hours))).isoformat(timespec="seconds")
+    ids = [int(i) for i in keep]
+    placeholders = ",".join("?" for _ in ids)
     with _connect() as conn:
         cur = conn.execute(
-            "DELETE FROM pending_items WHERE received_at < datetime('now', ?)",
-            (f"-{int(ttl_hours)} hours",),
+            f"DELETE FROM pending_items WHERE received_at < ? AND id NOT IN ({placeholders})",
+            [cutoff, *ids],
         )
         return cur.rowcount or 0
 
