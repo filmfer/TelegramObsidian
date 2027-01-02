@@ -225,21 +225,23 @@ def pending_delete(ids: List[int]) -> int:
         return cur.rowcount or 0
 
 
-def pending_expire(ttl_hours: int, keep: Iterable[int] = ()) -> int:
+def pending_expire(ttl_hours: int, keep: Iterable[int] = ()) -> List[Dict[str, Any]]:
     """Drop queued items older than ttl_hours, except the ids in ``keep``.
 
-    Returns rows removed. The cutoff uses the same clock and text format as
-    pending_add, because the two are compared as strings.
+    Returns the removed items, so the caller can delete their audio files. The
+    cutoff uses the same clock and text format as pending_add, because the two
+    are compared as strings.
     """
     cutoff = (datetime.now() - timedelta(hours=int(ttl_hours))).isoformat(timespec="seconds")
     ids = [int(i) for i in keep]
     placeholders = ",".join("?" for _ in ids)
     with _connect() as conn:
-        cur = conn.execute(
-            f"DELETE FROM pending_items WHERE received_at < ? AND id NOT IN ({placeholders})",
+        rows = conn.execute(
+            f"DELETE FROM pending_items WHERE received_at < ? AND id NOT IN ({placeholders}) "
+            "RETURNING id, item_type, content",
             [cutoff, *ids],
-        )
-        return cur.rowcount or 0
+        ).fetchall()
+    return [dict(r) for r in rows]
 
 
 # ---- Async wrappers (sqlite3 is blocking) ----

@@ -768,6 +768,75 @@ def test_queue_clear_deletes_only_what_was_asked():
           "expired" in press(yes) and queue_texts() == ["busy", "second"])
 
 
+def test_queue_clear_old_buttons_are_disarmed():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    first, _ = (ds.pending_add(CHAT, "text", t) for t in ("first", "last"))
+
+    def press(data):
+        update, replies, markups = button(data)
+        run(bot.queue_callback(update, ctx()))
+        return replies[0], markups[0]
+
+    def ask():
+        return buttons(press("que:clear")[1])[0]
+
+    bot._QUEUE_BUSY.add(first)
+    old = ask()                      # asks about "last" only
+    bot._QUEUE_BUSY.clear()
+    new = ask()                      # asks about both; same highest id
+    check("a newer clear question disarms the older button",
+          "expired" in press(old)[0] and queue_texts() == ["first", "last"])
+    press("que:no")
+    check("'Keep them' disarms the Yes button",
+          "expired" in press(new)[0] and queue_texts() == ["first", "last"])
+
+
+def test_expired_audio_file_is_deleted():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    old, fresh = audio("expired.oga"), audio("fresh.oga")
+    old_id = ds.pending_add(CHAT, "voice", bot._staging_content(str(old)))
+    ds.pending_add(CHAT, "voice", bot._staging_content(str(fresh)))
+    with ds._connect() as conn:
+        conn.execute("UPDATE pending_items SET received_at = '2020-01-01T00:00:00' WHERE id = ?", (old_id,))
+    left = bot._queue_count(CHAT, "voice")
+    check("an expired audio leaves no file behind", left == 1 and not old.exists() and fresh.exists())
+    ds.pending_clear(CHAT)
+
+
+def test_expiry_waits_for_a_claim():
+    import threading
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    item_id = ds.pending_add(CHAT, "text", "claimed")
+    listed, go_on = threading.Event(), threading.Event()
+    real_list = ds.pending_list
+
+    def slow_list(*a):
+        rows = real_list(*a)
+        with ds._connect() as conn:  # it passes its limit right now
+            conn.execute("UPDATE pending_items SET received_at = '2020-01-01T00:00:00'")
+        listed.set()
+        go_on.wait(5)
+        return rows
+
+    with patch.object(bot, "pending_list", slow_list):
+        claim = threading.Thread(target=bot._claim_queue, args=(CHAT, "text"))
+        claim.start()
+        listed.wait(5)
+        expire = threading.Thread(target=bot._expire_queue)
+        expire.start()
+        expire.join(0.3)             # must still be waiting for the claim
+        go_on.set()
+        claim.join(5)
+        expire.join(5)
+    kept = queue_texts() == ["claimed"] and bot._QUEUE_BUSY == {item_id}
+    bot._QUEUE_BUSY.clear()
+    check("an item can't expire while it is being claimed", kept)
+    ds.pending_clear(CHAT)
+
+
 def test_busy_items_do_not_expire():
     ds.pending_clear(CHAT)
     bot._QUEUE_BUSY.clear()

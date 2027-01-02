@@ -5,7 +5,9 @@ import json
 import logging
 import os
 import shutil
+import secrets
 import tempfile
+import threading
 import time
 from pathlib import Path
 from datetime import datetime, timezone
@@ -248,7 +250,8 @@ STAGING_DIR = Path(os.getenv("STAGING_DIR", "data/staging"))
 PENDING_QUEUE_TTL_HOURS = int(os.getenv("PENDING_QUEUE_TTL_HOURS", "24"))
 _QUEUE_BUSY: set[int] = set()  # pending_items ids currently being processed
 _QUEUE_LOCK = asyncio.Lock()
-_QUEUE_CLEAR_ASKED: dict[int, tuple[int, frozenset[int]]] = {}  # chat -> (last id, ids) in the open "Delete?" question
+_QUEUE_CLAIM = threading.Lock()  # claiming and expiring run in threads and must not overlap
+_QUEUE_CLEAR_ASKED: dict[int, tuple[str, frozenset[int]]] = {}  # chat -> (token, ids) of the open "Delete?" question
 # Disk-warning cooldown (Task: low-disk alerts)
 _last_disk_alert: float = 0.0
 DISK_ALERT_SECONDS = DEFAULT_ALERT_MINUTES * 60
@@ -372,9 +375,32 @@ def _write_probe() -> None:
     probe.unlink()
 
 
+def _delete_staged_audio(items: list) -> None:
+    """Delete the audio files of voice items that left the queue."""
+    for it in items:
+        path = _staging_entry(it["content"])[0] if it["item_type"] == "voice" else None
+        if path:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError as e:
+                logger.warning("Could not delete staging file: %s", e)
+
+
 def _expire_queue() -> None:
     """Drop queued items past their limit, never one that is being processed."""
-    pending_expire(PENDING_QUEUE_TTL_HOURS, keep=tuple(_QUEUE_BUSY))
+    with _QUEUE_CLAIM:
+        gone = pending_expire(PENDING_QUEUE_TTL_HOURS, keep=tuple(_QUEUE_BUSY))
+    _delete_staged_audio(gone)
+
+
+def _claim_queue(chat_id: int, kind: str) -> tuple:
+    """Mark this chat's waiting items as being processed: (all items, claimed items)."""
+    _expire_queue()
+    with _QUEUE_CLAIM:
+        all_items = pending_list(chat_id, kind)
+        items = [it for it in all_items if it["id"] not in _QUEUE_BUSY]
+        _QUEUE_BUSY.update(it["id"] for it in items)
+    return all_items, items
 
 
 def _queue_count(chat_id: int, kind: str) -> int:
@@ -1004,11 +1030,7 @@ async def _process_queue(
     chat_id = update.effective_chat.id
     if now is None:
         async with _QUEUE_LOCK:
-            await asyncio.to_thread(_expire_queue)
-            all_items = await asyncio.to_thread(pending_list, chat_id, kind)
-            items = [it for it in all_items if it["id"] not in _QUEUE_BUSY]
-            if items:
-                _QUEUE_BUSY.update(it["id"] for it in items)
+            all_items, items = await asyncio.to_thread(_claim_queue, chat_id, kind)
         if not all_items:
             what = "text messages. Send me plain text" if kind == "text" \
                 else "audio messages. Send me a voice note"
@@ -1168,7 +1190,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """que:text|voice — make the note; que:clear → que:yes:<last id> or que:no."""
+    """que:text|voice — make the note; que:clear → que:yes:<token> or que:no."""
     query = update.callback_query
     await query.answer()
     action, _, arg = query.data[4:].partition(":")
@@ -1189,18 +1211,18 @@ async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await query.edit_message_text("⏳ Those queued messages are already being processed.")
             return
         ids = frozenset(it["id"] for it in free_texts + free_voices)
-        last = max(ids)
-        _QUEUE_CLEAR_ASKED[chat_id] = (last, ids)  # "Yes" deletes these and nothing else
+        token = secrets.token_hex(4)
+        _QUEUE_CLEAR_ASKED[chat_id] = (token, ids)  # "Yes" deletes these and nothing else
         await query.edit_message_text(
             f"Delete {len(free_texts)} text message(s) and {len(free_voices)} audio(s) from the queue?",
             reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("Yes, delete", callback_data=f"que:yes:{last}"),
+                InlineKeyboardButton("Yes, delete", callback_data=f"que:yes:{token}"),
                 InlineKeyboardButton("Keep them", callback_data="que:no"),
             ]]),
         )
-    elif action == "yes" and arg.isdigit():
-        last, ids = _QUEUE_CLEAR_ASKED.get(chat_id, (None, frozenset()))
-        if last != int(arg):  # bot restarted, or a newer question replaced this one
+    elif action == "yes":
+        token, ids = _QUEUE_CLEAR_ASKED.get(chat_id, (None, frozenset()))
+        if token != arg:  # bot restarted, or a newer question replaced this one
             await query.edit_message_text("⌛ This question expired — open /queue again.")
             return
         del _QUEUE_CLEAR_ASKED[chat_id]
@@ -1210,14 +1232,7 @@ async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             gone = [it for it in candidates if it["id"] not in _QUEUE_BUSY]
             kept = len(candidates) - len(gone)
             await asyncio.to_thread(pending_delete, [it["id"] for it in gone])
-        for it in gone:
-            if it["item_type"] == "voice":
-                path, _ = _staging_entry(it["content"])
-                if path:
-                    try:
-                        Path(path).unlink(missing_ok=True)
-                    except OSError as e:
-                        logger.warning("Could not delete staging file: %s", e)
+        await asyncio.to_thread(_delete_staged_audio, gone)
         msg = f"🗑️ Removed {len(gone)} item(s) from the queue."
         if kept:
             verb = "is" if kept == 1 else "are"
@@ -1225,6 +1240,7 @@ async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             msg += f" {kept} {verb} being processed and {were} kept."
         await query.edit_message_text(msg)
     else:
+        _QUEUE_CLEAR_ASKED.pop(chat_id, None)  # "Keep them" also disarms the old "Yes"
         texts, voices = await _queued(chat_id)
         text, markup = _queue_view(texts, voices)
         await query.edit_message_text(text, reply_markup=markup)
