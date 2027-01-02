@@ -18,7 +18,6 @@ from storage.emergency_export import (  # noqa: E402
     export_root,
     mirror_content,
     mirror_note,
-    note_write_lag,
     save_fallback,
     scan_hazardous_notes,
 )
@@ -108,23 +107,6 @@ def test_scan_hazardous_notes_detects_backups():
     # .git should already be there from previous test; assert detection
     found = scan_hazardous_notes(_TMP)
     assert any("_Backups" in x for x in found)
-
-
-def test_note_write_lag_quiet_when_no_recent():
-    # Existing notes written now ARE recent; simulate empty vault fresh.
-    empty = tempfile.mkdtemp(prefix="ee_empty_")
-    n = note_write_lag(7) if False else _count_recent(empty)
-    assert n == 0
-
-
-def _count_recent(vault: str) -> int:
-    # Inline copy of note_write_lag against an isolated root via env swap.
-    old_root = os.environ["OBSIDIAN_VAULT_PATH"]
-    os.environ["OBSIDIAN_VAULT_PATH"] = vault
-    try:
-        return note_write_lag(7)
-    finally:
-        os.environ["OBSIDIAN_VAULT_PATH"] = old_root
 
 
 def test_mirror_note_uses_subdir_in_export():

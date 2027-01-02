@@ -16,9 +16,9 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,11 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def data_dir() -> Path:
+    """Folder of the database: on the server's own volume, not the Drive mount."""
+    return _db_path().parent
 
 
 def init_db() -> None:
@@ -149,6 +154,17 @@ def record_processed(
             )
     except sqlite3.Error as e:
         logger.error(f"Dedup insert failed: {e}")
+
+
+def saved_stats(hours: int = 24) -> Tuple[int, Optional[str]]:
+    """(notes saved in the last `hours`, time of the newest one or None)."""
+    since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(CASE WHEN created_at >= ? THEN 1 END), MAX(created_at) "
+            "FROM processed_items", (since,),
+        ).fetchone()
+    return row[0], row[1]
 
 
 # ---- Pending queue (used by the /text and /voice commands) ----

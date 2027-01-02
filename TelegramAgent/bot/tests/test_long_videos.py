@@ -244,8 +244,8 @@ async def run_upload(video):
     return replies, edits
 
 
-async def download(tmp):
-    p = Path(tmp) / "clip.mp4"
+async def download(dest):  # PTB takes a FILE path
+    p = Path(dest)
     p.write_bytes(b"same video bytes")
     return p
 

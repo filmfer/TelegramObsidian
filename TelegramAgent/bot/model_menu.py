@@ -148,7 +148,8 @@ async def offer_model_switch(update: Update, context: ContextTypes.DEFAULT_TYPE)
         logger.error("Could not fetch models for fallback UI: %s", e)
         catalog = get_catalog()
     markup, _count = build_keyboard(context, catalog)
-    await update.message.reply_text(
+    message = getattr(update, "effective_message", None) or update.message  # button presses
+    await message.reply_text(
         "🚨 AI analysis failed on every model in the chain.\n\n"
         f"{overview_text(catalog)}\n\nTap 🧪 Test chain, or pick a model and resend:",
         reply_markup=markup,
