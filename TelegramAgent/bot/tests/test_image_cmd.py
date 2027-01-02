@@ -36,19 +36,20 @@ def main():
     check("'detailed' NOT treated as /image", not bot._wants_image_analysis("detailed"))
     check("empty caption not detected", not bot._wants_image_analysis(""))
 
-    # 2. vision fallback chain: free tiers first, then registry free Gemini vision models
+    # 2. vision fallback chain: fast free models first, then the registry's others
     with patch("llm.provider._provider_ready",
-               side_effect=lambda p: p in ("zai", "gemini")):
+               side_effect=lambda p: p in ("groq", "gemini")):
         from llm.provider import vision_fallback_chain
         chain = vision_fallback_chain()
         check("retired gemini-2.0-flash not in chain", "gemini/gemini-2.0-flash" not in chain)
-        check("free tier before free Gemini vision models",
-              chain.index("zai/glm-4v-flash") < chain.index("gemini/gemini-4-hydrogen"))
+        check("fast free vision models first",
+              chain[:2] == ["gemini/gemini-3.5-flash-lite", "groq/qwen/qwen3.8-27b"])
+        check("retired third-party vision models gone", not any("glm-4v" in m or "llama-3.2" in m or "qwen-2.5" in m for m in chain))
     with patch("llm.provider._provider_ready", side_effect=lambda p: p == "gemini"):
         from llm.provider import vision_fallback_chain as vfc
         check("only-Gemini env still yields a chain",
-              vfc() == ["gemini/gemini-4-hydrogen", "gemini/gemini-helium",
-                        "gemini/gemini-3.8-flash"])
+              vfc() == ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash",
+                        "gemini/gemini-4-hydrogen", "gemini/gemini-helium"])
 
     # 3. vision_extract chunking for large sets (mock chat_vision)
     calls = []
@@ -70,7 +71,7 @@ def main():
             out = asyncio_run(ip.vision_extract(imgs, detailed=True))
         check("9 images chunked into 4+4+1", calls == [4, 4, 1])
         check("chunk outputs merged", out.count("extracted-") == 3)
-        check("chunk headers present", "Images img0" in out and "img8" in out)
+        check("per-image labels present", "## Image 1" in out and "## Image 9" in out)
 
     # 4. gallery + multiple attachments in the written note
     with tempfile.TemporaryDirectory() as td:

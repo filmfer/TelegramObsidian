@@ -662,43 +662,27 @@ async def litellm_acompletion(
     return content, usage_dict
 
 
-# Vision-capable models per provider (free tiers). The first with credentials wins;
-# then VISION_MODEL env overrides the pick entirely.
-_VISION_BY_PROVIDER = (
-    ("zai", "zai/glm-4v-flash"),             # Zhipu Z.AI — free GLM-4V
-    ("groq", "groq/llama-3.2-90b-vision-preview"),
-    ("openrouter", "openrouter/qwen/qwen-2.5-vl-7b-instruct:free"),
-)
-
-
-def default_vision_model() -> str:
-    """Pick a vision model for an available provider (or VISION_MODEL override)."""
-    override = os.getenv("VISION_MODEL", "").strip()
-    if override:
-        return override
-    for prefix, model in _VISION_BY_PROVIDER:
-        if _provider_ready(prefix):
-            return model
-    return _VISION_BY_PROVIDER[0][1]  # last resort — will fail if no key
+# Tried first for images: fast and reliable on the free tiers (checked 2027-01-02).
+# The registry's other free vision models follow. VISION_MODEL overrides the pick.
+_VISION_FIRST = ("gemini/gemini-3.5-flash-lite", "groq/qwen/qwen3.8-27b")
 
 
 def vision_fallback_chain() -> List[str]:
-    """Ordered vision models: VISION_MODEL override first, then FREE tiers
-    (including free Gemini vision models from the registry).
-    Only providers with credentials are included.
-    """
+    """Ordered vision models: VISION_MODEL override, the fast free ones, then
+    the registry's other free vision models. Only providers with credentials."""
     chain: List[str] = []
     override = os.getenv("VISION_MODEL", "").strip()
     if override:
         chain.append(override)
-    for prefix, model in _VISION_BY_PROVIDER:
-        if _provider_ready(prefix) and model not in chain:
+    for model in [*_VISION_FIRST, *(m for m in free_models() if is_vision(m))]:
+        if _provider_ready(_provider_from_model(model)) and model not in chain:
             chain.append(model)
-    if _provider_ready("gemini"):
-        for model in free_models():
-            if _provider_from_model(model) == "gemini" and is_vision(model) and model not in chain:
-                chain.append(model)
-    return chain or [default_vision_model()]
+    return chain or [_VISION_FIRST[0]]  # no keys: fails cleanly, caller uses OCR
+
+
+def default_vision_model() -> str:
+    """First vision model that would be tried."""
+    return vision_fallback_chain()[0]
 
 
 async def chat_vision(
@@ -710,9 +694,11 @@ async def chat_vision(
     """Vision completion: text + one or more base64 data-URI images via litellm.
 
     Tries every model in ``vision_fallback_chain()`` (VISION_MODEL override →
-    free tiers → free Gemini vision models). The caller's active TEXT model is
-    never touched — vision calls are stateless. Returns ``(text, {"model": ...})``
-    on success, ``None`` when every candidate failed. Callers fall back to OCR.
+    free Gemini vision models → other free tiers), skipping models HEALTH marks
+    dead / cooling down / key-rejected, and records outcomes in HEALTH like
+    chat(). The caller's active TEXT model is never touched. Returns
+    ``(text, {"model": ...})`` on success, ``None`` when every candidate
+    failed. Callers fall back to OCR.
     """
     import litellm
 
@@ -726,25 +712,34 @@ async def chat_vision(
         {"role": "user", "content": content},
     ]
     last_error: Optional[Exception] = None
+    try:
+        timeout = max(5, int(os.getenv("VISION_TIMEOUT_SECONDS", "60")))
+    except ValueError:
+        timeout = 60
     for model in chain:
+        provider = _provider_from_model(model)
+        if not HEALTH.usable(model, provider) or HEALTH.cooldown_left(model) > 0:
+            continue
         try:
             kwargs = _build_completion_kwargs(
-                model, messages, max_tokens=max_tokens, temperature=0.2, timeout=180
+                model, messages, max_tokens=max_tokens, temperature=0.2, timeout=timeout
             )
             response = await litellm.acompletion(**kwargs)
             text = (response.choices[0].message.content or "").strip()
             if not text:
-                logger.warning("Vision model '%s' returned empty content", model)
-                last_error = ValueError("empty vision response")
-                continue
-            logger.info("Vision extraction succeeded with '%s'", model)
-            return text, {"model": model}
+                raise _EmptyResponse("empty response")
         except Exception as e:
             last_error = e
-            logger.error(
-                "Vision completion failed on '%s': %s [%s]",
-                model, e, type(e).__name__, exc_info=True,
-            )
+            err = ClassifiedError(ErrorKind.EMPTY, message="empty response") \
+                if isinstance(e, _EmptyResponse) else classify_error(e)
+            if err.kind is not ErrorKind.TOO_LARGE:  # image size can't be estimated → no ceiling
+                HEALTH.record_failure(model, provider, err, 0)
+            log = logger.error if err.kind in (ErrorKind.AUTH, ErrorKind.UNKNOWN) else logger.warning
+            log("Vision completion failed on '%s' [%s]: %s", model, err.kind.value, err.message[:200])
+            continue
+        HEALTH.record_success(model)
+        logger.info("Vision extraction succeeded with '%s'", model)
+        return text, {"model": model}
     logger.error("All vision models failed (%s); chain=%s", last_error, chain)
     return None
 

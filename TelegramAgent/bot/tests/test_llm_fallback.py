@@ -131,7 +131,7 @@ def test_registry():
           "gemini/gemini-4-neon" in reg["paid"])
     check("gemini-4 context is 1048576", context_for("gemini/gemini-4-hydrogen") == 1048576)
     check("gemini-4-hydrogen is vision", is_vision("gemini/gemini-4-hydrogen"))
-    check("gemini-3.5-flash-lite is not vision", not is_vision("gemini/gemini-3.5-flash-lite"))
+    check("gemini-3.5-flash-lite is vision", is_vision("gemini/gemini-3.5-flash-lite"))
 
     with tempfile.TemporaryDirectory() as td:
         ov = Path(td) / "models.yaml"
@@ -192,9 +192,10 @@ def test_free_pool():
     check("interleaving: limit=4 includes groq, zai, gemini, openrouter",
           provs4 == {"groq", "zai", "gemini", "openrouter"})
 
+    from llm.model_registry import free_models
     gem_in_pool = [m for m in pool if m.startswith("gemini/")]
-    check("gemini order follows registry (flash-lite first)",
-          gem_in_pool[:3] == ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash", "gemini/gemini-4-hydrogen"])
+    check("gemini order follows the registry",
+          gem_in_pool == [m for m in free_models() if m in gem_in_pool] and len(gem_in_pool) >= 2)
     check("70b ranked before 8b", pool.index("groq/llama-3.3-70b-versatile") < pool.index("groq/llama-3.1-8b-instant"))
     with patch.dict(os.environ, {"LLM_FREE_MODELS": "gemini/gemini-4-hydrogen"}):
         check("LLM_FREE_MODELS pinned first", free_pool(catalog, info)[0] == "gemini/gemini-4-hydrogen")

@@ -81,6 +81,42 @@ def extract_external_links(payload: Dict[str, Any]) -> List[str]:
     return links
 
 
+def _tweet_photos(tweet: Dict[str, Any]) -> List[str]:
+    """Photo URLs of one tweet (videos are skipped — no thumbnails)."""
+    media = tweet.get("media") or {}
+    photos = media.get("photos")
+    if photos is None:
+        photos = [m for m in (media.get("all") or [])
+                  if isinstance(m, dict) and m.get("type") == "photo"]
+    return [str(p.get("url")) for p in photos if isinstance(p, dict) and p.get("url")]
+
+
+def _author_thread(tweet: Dict[str, Any]) -> List[Dict[str, Any]]:
+    author = tweet.get("author") or {}
+    return [
+        t for t in (tweet.get("thread") or [])
+        if isinstance(t, dict) and (t.get("author") or {}).get("id") == author.get("id")
+    ]
+
+
+def extract_photo_urls(payload: Dict[str, Any]) -> List[str]:
+    """All photo URLs in order: main tweet, author's self-reply thread, quoted
+    tweet. De-duplicated; no extra request (uses the payload already fetched)."""
+    tweet = payload.get("tweet") or {}
+    tweets = [tweet, *_author_thread(tweet)]
+    quote = tweet.get("quote")
+    if isinstance(quote, dict):
+        tweets.append(quote)
+    seen: set = set()
+    out: List[str] = []
+    for tw in tweets:
+        for url in _tweet_photos(tw):
+            if url not in seen:
+                seen.add(url)
+                out.append(url)
+    return out
+
+
 def _fmt_date(tweet: Dict[str, Any]) -> str:
     ts = tweet.get("created_timestamp")
     if isinstance(ts, (int, float)):
@@ -97,7 +133,9 @@ def _tweet_section(tweet: Dict[str, Any], heading: Optional[str]) -> List[str]:
     if text:
         lines.append(text)
         lines.append("")
-    media = (tweet.get("media") or {}).get("all") or []
+    media = (tweet.get("media") or {}).get("all") or [
+        {"type": "photo", "url": u} for u in _tweet_photos(tweet)
+    ]
     for item in media:
         m_url = str(item.get("url") or "")
         m_type = str(item.get("type") or "media")
@@ -114,11 +152,12 @@ def build_thread_markdown(
 ) -> Tuple[Optional[str], Optional[str]]:
     """
     Render the thread payload as one Markdown document.
-    Returns (markdown, og_image_url) — (None, None) when the payload is empty.
+    Returns (markdown, og_image_url) — (None, None) when the payload is empty
+    (a photo-only tweet without text still yields content).
     """
     tweet = payload.get("tweet") or {}
     text = str(tweet.get("text") or "").strip()
-    if not tweet or not text:
+    if not tweet or not (text or extract_photo_urls(payload)):
         return None, None
 
     author = tweet.get("author") or {}
@@ -131,10 +170,7 @@ def build_thread_markdown(
     if media:
         og_image = str(media[0].get("url") or "") or None
 
-    thread = [
-        t for t in (tweet.get("thread") or [])
-        if isinstance(t, dict) and (t.get("author") or {}).get("id") == author.get("id")
-    ]
+    thread = _author_thread(tweet)
 
     lines = [
         f"# 🧵 X/Twitter — {name} (@{handle})",
@@ -172,9 +208,17 @@ async def fetch_x_thread(url: str) -> Tuple[Optional[str], Optional[str]]:
     Returns (markdown, og_image) or (None, None) on any failure — the caller
     then falls back to the generic scrape chain.
     """
+    md, og_image, _ = await fetch_x_thread_full(url)
+    return md, og_image
+
+
+async def fetch_x_thread_full(
+    url: str,
+) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """Like fetch_x_thread, plus every photo URL of the post (one request)."""
     status_id = extract_tweet_id(url)
     if not status_id:
-        return None, None
+        return None, None, []
 
     try:
         # fxtwitter sits behind a bot filter: a browser-like User-Agent is required
@@ -191,15 +235,16 @@ async def fetch_x_thread(url: str) -> Tuple[Optional[str], Optional[str]]:
             )
         if resp.status_code != 200:
             logger.warning(f"fxtwitter returned {resp.status_code} for status {status_id}")
-            return None, None
+            return None, None, []
         payload = resp.json()
     except Exception as e:
         logger.warning(f"fxtwitter request failed for status {status_id}: {e}")
-        return None, None
+        return None, None, []
 
     tweet = payload.get("tweet") or {}
-    if not tweet.get("text"):
-        return None, None
+    photos = extract_photo_urls(payload)
+    if not tweet.get("text") and not photos:
+        return None, None, []
 
     thread = tweet.get("thread") or []
     logger.info(
@@ -219,4 +264,5 @@ async def fetch_x_thread(url: str) -> Tuple[Optional[str], Optional[str]]:
         if link_text:
             resources.append((link, link_text))
 
-    return build_thread_markdown(payload, resources=resources)
+    md, og_image = build_thread_markdown(payload, resources=resources)
+    return md, og_image, photos
