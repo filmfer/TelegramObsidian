@@ -940,6 +940,86 @@ def test_book_pipeline_fixes() -> None:
 
 
 # ------------------------------------------------------------ /models UI ---
+def test_reset_and_catalog_races():
+    err = classify_error(GEM_RPM)
+    _setup_catalog()
+    HEALTH.reset()
+
+    async def reset_during_call(**_k):
+        HEALTH.reset()
+        raise RuntimeError(GEM_RPM if isinstance(GEM_RPM, str) else str(GEM_RPM))
+
+    with patch.object(prov, "litellm_acompletion", reset_during_call):
+        res = run(prov.probe_models(["groq/openai/gpt-oss-120b"]))
+    check("failure of a call started before a reset is ignored",
+          not res[0]["ok"] and not HEALTH.cooldown_until and not HEALTH.dead)
+    HEALTH.record_failure("groq/m", "groq", err, 1, HEALTH.generation)
+    check("failure after the reset still counts", HEALTH.cooldown_left("groq/m") > 0)
+    HEALTH.reset()
+
+    active, peak, order = 0, 0, []
+
+    async def fetch():
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        n = len(order)
+        order.append(n)
+        await asyncio.sleep(0.02 if n == 0 else 0)  # the older fetch is the slow one
+        active -= 1
+        return {"groq": [f"groq/{n}"]}
+
+    async def both():
+        return await asyncio.gather(prov.list_available_models(), prov.list_available_models())
+
+    with patch.object(prov, "_fetch_catalog", fetch):
+        got = run(both())
+    check("catalog refreshes never overlap", peak == 1 and [g["groq"][0] for g in got] == ["groq/0", "groq/1"])
+
+
+def test_interactive_wait():
+    from types import SimpleNamespace
+
+    import bot
+    import llm.analyzer as an
+    import llm.video_summarizer as vs
+    waits = {}
+
+    def fake(name):
+        async def chat(*_a, max_wait=0.0, **_k):
+            waits[name] = max_wait
+            return 'META_JSON: {"title": "T", "category": "ai", "tags": []}\n\nBody', {}
+        return chat
+
+    with patch.object(an, "chat", fake("raw")):
+        run(an._extract_metadata("text"))
+    with patch.object(vs, "chat", fake("video")):
+        run(vs.summarize_video({}, [SimpleNamespace(text="words")], "ai"))
+
+    async def no_dup(*_a, **_k):
+        return False
+
+    async def page(_url):
+        return "page text"
+
+    async def quiet(*_a, **_k):
+        return None
+
+    status = SimpleNamespace(update=quiet, fail=quiet)
+    upd = SimpleNamespace(message=SimpleNamespace(reply_text=quiet), callback_query=None)
+    with patch.object(bot, "chat", fake("research")), \
+            patch.object(bot, "_reject_duplicate", no_dup), \
+            patch.object(bot, "search_web", lambda *_a: [{"title": "t", "url": "http://x"}]), \
+            patch.object(bot, "parse_link", page), \
+            patch.object(bot, "write_note_to_vault", lambda _n: None):
+        run(bot._research_topic(upd, None, "topic", status))
+    import llm.health as health
+    check("interactive wait covers the default cool-down",
+          an.INTERACTIVE_MAX_WAIT > health.RATE_LIMIT_COOLDOWN + 1)
+    check("/raw, video and /research wait out short rate limits",
+          waits == dict.fromkeys(("raw", "video", "research"), an.INTERACTIVE_MAX_WAIT))
+
+
 def test_model_menu():
     from types import SimpleNamespace
 
@@ -959,7 +1039,7 @@ def test_model_menu():
     check("message fits Telegram limit", len(text) < 3500)
 
     ctx = SimpleNamespace(bot_data={})
-    markup, count = mm.build_keyboard(ctx, catalog)
+    markup, count = mm.build_keyboard(catalog)
     rows = markup.inline_keyboard
     check("keyboard: Auto + Test/Reset rows first",
           rows[0][0].callback_data == "swm:auto"
@@ -969,8 +1049,10 @@ def test_model_menu():
 
     edits = []
 
-    async def answer(*_a, **_k):
-        return None
+    answers = []
+
+    async def answer(*a, **k):
+        answers.append((a, k))
 
     async def edit(text, **_k):
         edits.append(text)
@@ -978,6 +1060,27 @@ def test_model_menu():
     query = SimpleNamespace(data="swm:auto", answer=answer, edit_message_text=edit)
     run(mm.model_choice_callback(SimpleNamespace(callback_query=query), ctx))
     check("tap Auto sets 'auto' mode", prov.get_current_model() == "auto" and "Auto" in edits[-1])
+
+    # A button of an older menu still selects the model on its label
+    old_model = sorted(mm.selectable_models(catalog) - {prov.get_current_model()})[0]
+    old_button = next(b for r in rows[2:] for b in r if old_model in b.text)
+    changed = {"groq": ["groq/aaa-new-model", old_model]}  # every position shifts
+    mm.build_keyboard(changed)
+    query.data = old_button.callback_data
+    with patch.object(mm, "get_catalog", lambda: changed):
+        run(mm.model_choice_callback(SimpleNamespace(callback_query=query), ctx))
+    check("old menu button selects its own model",
+          prov.get_current_model() == old_model)
+    answers.clear()
+    query.data = "swm:3"  # index buttons sent before this change
+    run(mm.model_choice_callback(SimpleNamespace(callback_query=query), ctx))
+    check("unknown button: one 'expired' alert, choice unchanged",
+          len(answers) == 1 and "expired" in answers[0][0][0]
+          and answers[0][1].get("show_alert") is True
+          and prov.get_current_model() == old_model)
+    picker = mm.selectable_models({**catalog, "openrouter": ["openrouter/x/y:free"]})
+    check("picker hides models without credentials",
+          "openrouter/x/y:free" not in picker and len(picker - {old_model}) >= 2)
 
     query.data = "mdl:reset"
     run(mm.model_tools_callback(SimpleNamespace(callback_query=query), ctx))
@@ -996,7 +1099,7 @@ def test_model_menu():
     import bot
     src = Path(bot.__file__).read_text(encoding="utf-8")
     check("handlers registered for swm:auto and mdl:*",
-          'pattern=r"^swm:(\\d+|auto)$"' in src and 'pattern=r"^mdl:(test|reset)$"' in src)
+          'pattern=r"^swm:(auto|[0-9a-f]+)$"' in src and 'pattern=r"^mdl:(test|reset)$"' in src)
 
 
 def main():
@@ -1011,6 +1114,8 @@ def main():
     test_book_resume()
     test_book_pipeline_fixes()
     test_model_menu()
+    test_reset_and_catalog_races()
+    test_interactive_wait()
     print(f"\n{sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
     return 0 if all(ok for _, ok in results) else 1
 

@@ -104,11 +104,23 @@ def test_allowlist():
 
 
 def test_config_path():
+    import subprocess
     import llm.provider as prov
 
+    # Fresh processes: the path is read once, at import
+    bot_dir = Path(__file__).resolve().parent.parent
+
+    def config_path(**extra):
+        env = {k: v for k, v in os.environ.items() if k != "AGENT_CONFIG_PATH"}
+        out = subprocess.run(
+            [sys.executable, "-c", "import llm.provider as p; print(p.CONFIG_PATH)"],
+            cwd=bot_dir, env={**env, **extra}, capture_output=True, text=True, timeout=60)
+        return Path(out.stdout.strip().splitlines()[-1])
+
     check("config defaults to <bot>/data/config.json (Docker volume)",
-          prov.CONFIG_PATH.parts[-2:] == ("data", "config.json")
-          or "AGENT_CONFIG_PATH" in os.environ)
+          config_path() == bot_dir / "data" / "config.json")
+    check("AGENT_CONFIG_PATH overrides the config path",
+          config_path(AGENT_CONFIG_PATH="/tmp/other.json") == Path("/tmp/other.json"))
 
     with tempfile.TemporaryDirectory() as td:
         new, legacy = Path(td, "data", "config.json"), Path(td, "config.json")
@@ -123,6 +135,29 @@ def test_config_path():
             check("new path wins after migration", prov.get_current_model() == "gemini/new")
         finally:
             prov.CONFIG_PATH, prov._LEGACY_CONFIG_PATH = old
+
+
+def test_chat_id_and_rejected_log():
+    import access_control as ac
+
+    check("TELEGRAM_CHAT_ID: positive, group and invalid ids",
+          [ac.parse_chat_id(v) for v in ("42", " -100123 ", "", None, "abc")]
+          == [42, -100123, None, None, None])
+    guard = ac.make_guard(frozenset({1}))
+    ac._rejected_logged.clear()
+
+    async def strangers():
+        for uid in range(10, 30):
+            upd = Update(uid)
+            with patch.object(Update, "effective_user", User(uid, "x", False)):
+                try:
+                    await guard(upd, None)
+                except ApplicationHandlerStop:
+                    pass
+    with patch.object(ac, "_MAX_REJECTED_LOGGED", 5):
+        asyncio.run(strangers())
+    check("rejected-sender log stays bounded", ac._rejected_logged == set(range(10, 15)))
+    ac._rejected_logged.clear()
 
 
 def test_no_overwrite():
@@ -259,6 +294,7 @@ def main():
     test_log_redaction_and_dots()
     test_allowlist()
     test_config_path()
+    test_chat_id_and_rejected_log()
     test_no_overwrite()
     test_detail_level()
     test_cooldown_prune_and_errors()

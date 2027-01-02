@@ -258,7 +258,16 @@ def _list_gemini_sync() -> Tuple[List[str], Dict[str, dict]]:
     return sorted(set(names)), info
 
 
+_catalog_lock = asyncio.Lock()
+
+
 async def list_available_models() -> Dict[str, List[str]]:
+    """Refresh the catalog, one refresh at a time so an older result never wins."""
+    async with _catalog_lock:
+        return await _fetch_catalog()
+
+
+async def _fetch_catalog() -> Dict[str, List[str]]:
     """
     Query every configured provider for its live model catalog.
     Returns {provider_prefix: ["provider/model", ...]} and caches it together
@@ -478,9 +487,6 @@ def plan_chain(input_tokens: int, max_tokens: int) -> Dict[str, Any]:
     return {"ready": ready, "cooling": cooling, "size_blocked": size_blocked}
 
 
-_catalog_lock = asyncio.Lock()
-
-
 async def _maybe_refresh_catalog() -> None:
     """Refresh the model catalog at most every CATALOG_TTL_SECONDS (never raises)."""
     last = _load_config().get("last_model_check")
@@ -498,11 +504,10 @@ async def _maybe_refresh_catalog() -> None:
         return
     if _catalog_lock.locked():
         return  # another request is refreshing; use the cached catalog meanwhile
-    async with _catalog_lock:
-        try:
-            await asyncio.wait_for(list_available_models(), 45)
-        except Exception as e:  # discovery is best-effort; the chain works without it
-            logger.warning("Model catalog refresh failed: %s", e)
+    try:
+        await asyncio.wait_for(list_available_models(), 45)
+    except Exception as e:  # discovery is best-effort; the chain works without it
+        logger.warning("Model catalog refresh failed: %s", e)
 
 
 async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
@@ -545,6 +550,7 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
                     break  # the retry would exceed the daily limit
                 if _is_paid_fallback(model, first_choice) and not _count_paid_call():
                     break  # uncounted paid calls would defeat the limit
+                generation = HEALTH.generation
                 try:
                     resp, usage_dict = await litellm_acompletion(
                         model=model, system=system_prompt, user=user_content,
@@ -558,7 +564,8 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
                     if err.kind is ErrorKind.TRANSIENT and attempt == 1 and not err.timeout:
                         await asyncio.sleep(2)
                         continue  # one quick retry on the same model
-                    HEALTH.record_failure(model, provider, err, input_tokens + fitted + headroom)
+                    HEALTH.record_failure(model, provider, err, input_tokens + fitted + headroom,
+                                          generation)
                     too_large = too_large or err.kind is ErrorKind.TOO_LARGE
                     attempts.append({"model": model, "kind": err.kind.value, "error": err.message[:200]})
                     log = logger.error if err.kind in (ErrorKind.AUTH, ErrorKind.UNKNOWN) else logger.warning
@@ -603,6 +610,7 @@ async def probe_models(models: List[str], timeout: float = 25) -> List[Dict[str,
     """Ping models concurrently with a tiny prompt; results feed HEALTH too."""
     async def one(model: str) -> Dict[str, Any]:
         t0 = time.monotonic()
+        generation = HEALTH.generation
         try:
             resp, _ = await asyncio.wait_for(
                 litellm_acompletion(model=model, system="Reply with OK.", user="ping", max_tokens=5),
@@ -612,7 +620,7 @@ async def probe_models(models: List[str], timeout: float = 25) -> List[Dict[str,
             return {"model": model, "ok": True, "secs": time.monotonic() - t0, "kind": ""}
         except Exception as e:
             err = classify_error(e)
-            HEALTH.record_failure(model, _provider_from_model(model), err, 50)
+            HEALTH.record_failure(model, _provider_from_model(model), err, 50, generation)
             return {"model": model, "ok": False, "secs": time.monotonic() - t0, "kind": err.kind.value}
 
     return list(await asyncio.gather(*(one(m) for m in models)))
@@ -730,6 +738,7 @@ async def chat_vision(
         provider = _provider_from_model(model)
         if not HEALTH.usable(model, provider) or HEALTH.cooldown_left(model) > 0:
             continue
+        generation = HEALTH.generation
         try:
             kwargs = _build_completion_kwargs(
                 model, messages, max_tokens=max_tokens, temperature=0.2, timeout=timeout
@@ -743,7 +752,7 @@ async def chat_vision(
             err = ClassifiedError(ErrorKind.EMPTY, message="empty response") \
                 if isinstance(e, _EmptyResponse) else classify_error(e)
             if err.kind is not ErrorKind.TOO_LARGE:  # image size can't be estimated → no ceiling
-                HEALTH.record_failure(model, provider, err, 0)
+                HEALTH.record_failure(model, provider, err, 0, generation)
             log = logger.error if err.kind in (ErrorKind.AUTH, ErrorKind.UNKNOWN) else logger.warning
             log("Vision completion failed on '%s' [%s]: %s", model, err.kind.value, err.message[:200])
             continue

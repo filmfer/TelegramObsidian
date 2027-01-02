@@ -46,6 +46,7 @@ class ModelHealth:
     ok_count: Dict[str, int] = field(default_factory=dict)
     fail_count: Dict[str, int] = field(default_factory=dict)
     last_ok: Optional[str] = None
+    generation: int = 0  # +1 per reset; failures of calls started before it are ignored
 
     # ------------------------------------------------------------ record ---
     def record_success(self, model: str) -> None:
@@ -55,7 +56,9 @@ class ModelHealth:
         self.last_ok = model
 
     def record_failure(self, model: str, provider: str, err: ClassifiedError,
-                       request_tokens: int) -> None:
+                       request_tokens: int, generation: Optional[int] = None) -> None:
+        if generation is not None and generation != self.generation:
+            return  # the call started before the user reset the health state
         self.fail_count[model] = self.fail_count.get(model, 0) + 1
         kind = err.kind
         if kind is ErrorKind.AUTH:
@@ -98,6 +101,7 @@ class ModelHealth:
         return cap - 1 if cap else None
 
     def reset(self) -> None:
+        self.generation += 1
         for d in (self.cooldown_until, self.cooldown_reason, self.dead,
                   self.auth_failed, self.ceiling):
             d.clear()
