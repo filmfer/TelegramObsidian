@@ -6,6 +6,7 @@ Run:
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -24,6 +25,7 @@ from storage.vault_organizer import (  # noqa: E402
     apply_merge,
     apply_merge_report,
     build_merge_plan,
+    finish_pending_moves,
     load_taxonomy,
     make_keyword_suggester,
     scan_categories,
@@ -323,6 +325,253 @@ with tempfile.TemporaryDirectory() as td:
           got.get("Finance/o0-2.md") == "only copy" and "body" in got.get("Finance/o0.md", "")
           and got.get("Finance/Keep/k-2.md") == "only sub copy"
           and got.get("Finance/Keep/k.md") == ODD_NOTE and len(got) == 4)
+
+# ---- PR #17 review, second part ----
+PENDING_FILE = Path(os.environ["ORGANIZE_JOURNAL_DIR"]) / "pending.json"
+
+
+def _pending_for(vault_path: Path) -> list:
+    if not PENDING_FILE.is_file():
+        return []
+    return [e for e in json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+            if e["vault"] == str(vault_path)]
+
+
+# (1) Separate note with identical retagged text is NOT merged; both remain.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    import storage.vault_organizer as vo
+    retagged = vo._retag(ODD_NOTE, "Finance", "OddStuff")
+    assert retagged is not None
+    (v / "Finance" / "o0.md").write_text(retagged, encoding="utf-8")
+    r = apply_merge_report(str(v), PLAN)
+    check("Separate note with identical retagged text is not merged",
+          r.moved == 1 and not (v / "OddStuff" / "o0.md").exists()
+          and (v / "Finance" / "o0.md").read_text(encoding="utf-8") == retagged
+          and (v / "Finance" / "o0-moved.md").read_text(encoding="utf-8") == retagged)
+
+# A failure right after a taken name was seen must not mark that note as ours.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    (v / "Finance" / "o0.md").write_text(retagged, encoding="utf-8")
+    orig_open = Path.open
+
+    def _no_new_files(self, mode="r", *a, **k):
+        if mode == "x" and str(self).startswith(str(v)):
+            raise OSError(5, "Input/output error")
+        return orig_open(self, mode, *a, **k)
+
+    Path.open = _no_new_files  # type: ignore[method-assign]
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.open = orig_open  # type: ignore[method-assign]
+    r2 = apply_merge_report(str(v), PLAN)
+    check("Another note's file is never on record as our own",
+          r1.failed == 1 and r2.moved == 1
+          and sorted(p.name for p in (v / "Finance").glob("o0*.md")) == ["o0-moved.md", "o0.md"])
+
+# Interrupted move whose dest was -moved is reused directly on retry.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    (v / "Finance" / "o0.md").write_text("unrelated", encoding="utf-8")
+    src = v / "OddStuff" / "o0.md"
+    orig_unlink = Path.unlink
+
+    def _fail_unlink_moved(self, *a, **k):
+        if self == src:
+            raise OSError(5, "Input/output error")
+        return orig_unlink(self, *a, **k)
+
+    Path.unlink = _fail_unlink_moved  # type: ignore[method-assign]
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.unlink = orig_unlink  # type: ignore[method-assign]
+    r2 = apply_merge_report(str(v), PLAN)
+    check("Interrupted -moved destination is reused directly on retry",
+          r1.failed == 1 and r2.moved == 1 and not src.exists()
+          and sorted(p.name for p in (v / "Finance").glob("o0*.md")) == ["o0-moved.md", "o0.md"])
+
+# (3) Crash after source delete, before export update: undo row exists and recovery finishes export.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    import storage.vault_organizer as vo
+    shutil.rmtree(EXPORT, ignore_errors=True)
+    (EXPORT / "OddStuff").mkdir(parents=True, exist_ok=True)
+    (EXPORT / "OddStuff" / "o0.md").write_text(ODD_NOTE, encoding="utf-8")
+    before_tsvs = set(Path(os.environ["ORGANIZE_JOURNAL_DIR"]).glob("*.tsv"))
+    orig_mc = vo.mirror_content
+
+    def _die_before_export(*a, **k):
+        raise KeyboardInterrupt
+
+    vo.mirror_content = _die_before_export
+    try:
+        apply_merge_report(str(v), PLAN)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        vo.mirror_content = orig_mc
+
+    new_tsvs = set(Path(os.environ["ORGANIZE_JOURNAL_DIR"]).glob("*.tsv")) - before_tsvs
+    has_undo = len(new_tsvs) == 1 and "OddStuff/o0.md\tFinance/o0.md" in new_tsvs.pop().read_text(encoding="utf-8")
+    still_pending = len(_pending_for(v)) == 1
+    finished = finish_pending_moves(str(v))
+    check("Crash before export keeps undo row and recovery finishes export",
+          has_undo and still_pending and finished == 1
+          and not (EXPORT / "OddStuff" / "o0.md").exists()
+          and (EXPORT / "Finance" / "o0.md").is_file()
+          and not _pending_for(v))
+
+# (4) Export update fails once (mirror_content returns None): retried on next run.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    import storage.vault_organizer as vo
+    shutil.rmtree(EXPORT, ignore_errors=True)
+    (EXPORT / "OddStuff").mkdir(parents=True, exist_ok=True)
+    (EXPORT / "OddStuff" / "o0.md").write_text(ODD_NOTE, encoding="utf-8")
+    orig_mc = vo.mirror_content
+    vo.mirror_content = lambda *a, **k: None
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        vo.mirror_content = orig_mc
+    pending_after_fail = len(_pending_for(v)) == 1 and (EXPORT / "OddStuff" / "o0.md").is_file()
+    apply_merge_report(str(v), PLAN)
+    check("Failed note export update is retried on next run",
+          r1.moved == 1 and pending_after_fail
+          and not (EXPORT / "OddStuff" / "o0.md").exists()
+          and (EXPORT / "Finance" / "o0.md").is_file()
+          and not _pending_for(v))
+
+# (5) Sub-folder export update fails once (mirror_move returns False): retried on next run.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 0)
+    (v / "OddStuff" / "Sub").mkdir()
+    (v / "OddStuff" / "Sub" / "s.md").write_text(ODD_NOTE, encoding="utf-8")
+    shutil.rmtree(EXPORT, ignore_errors=True)
+    (EXPORT / "OddStuff" / "Sub").mkdir(parents=True, exist_ok=True)
+    (EXPORT / "OddStuff" / "Sub" / "s.md").write_text(ODD_NOTE, encoding="utf-8")
+    import storage.vault_organizer as vo
+    orig_mm = vo.mirror_move
+    vo.mirror_move = lambda *a, **k: False
+    try:
+        apply_merge_report(str(v), PLAN)
+    finally:
+        vo.mirror_move = orig_mm
+    sub_pending = (
+        len(_pending_for(v)) == 1
+        and _pending_for(v)[0]["kind"] == "folder"
+        and (EXPORT / "OddStuff" / "Sub" / "s.md").is_file()
+    )
+    apply_merge_report(str(v), PLAN)
+    check("Failed sub-folder export update is retried on next run",
+          sub_pending and not (EXPORT / "OddStuff" / "Sub").exists()
+          and (EXPORT / "Finance" / "Sub" / "s.md").is_file()
+          and not _pending_for(v))
+
+# (6) Crash mid-write leaves a partial destination: next run completes it with no extra note.
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    import storage.vault_organizer as vo
+    retagged = vo._retag(ODD_NOTE, "Finance", "OddStuff")
+    orig_open = Path.open
+
+    class _CrashMidWrite:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            self.fh.close()
+
+        def write(self, text):
+            self.fh.write(text[:10])
+            self.fh.flush()
+            raise KeyboardInterrupt
+
+    def _crash_open(self, mode="r", *a, **k):
+        fh = orig_open(self, mode, *a, **k)
+        return _CrashMidWrite(fh) if mode == "x" and str(self).startswith(str(v)) else fh
+
+    Path.open = _crash_open  # type: ignore[method-assign]
+    try:
+        apply_merge_report(str(v), PLAN)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        Path.open = orig_open  # type: ignore[method-assign]
+
+    partial_left = (v / "Finance" / "o0.md").is_file() and len((v / "Finance" / "o0.md").read_text(encoding="utf-8")) == 10
+    r2 = apply_merge_report(str(v), PLAN)
+    check("Crash mid-write partial destination is completed with no extra note",
+          partial_left and r2.moved == 1 and not (v / "OddStuff" / "o0.md").exists()
+          and [p.name for p in (v / "Finance").glob("o0*.md")] == ["o0.md"]
+          and (v / "Finance" / "o0.md").read_text(encoding="utf-8") == retagged
+          and not _pending_for(v))
+
+# (7) Failed source delete leaves no undo row (both single-note and multi-note runs).
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    src = v / "OddStuff" / "o0.md"
+    before_tsvs = set(Path(os.environ["ORGANIZE_JOURNAL_DIR"]).glob("*.tsv"))
+    orig_unlink = Path.unlink
+
+    def _fail_unlink_single(self, *a, **k):
+        if self == src:
+            raise OSError(5, "Input/output error")
+        return orig_unlink(self, *a, **k)
+
+    Path.unlink = _fail_unlink_single  # type: ignore[method-assign]
+    try:
+        r = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.unlink = orig_unlink  # type: ignore[method-assign]
+    new_tsvs = set(Path(os.environ["ORGANIZE_JOURNAL_DIR"]).glob("*.tsv")) - before_tsvs
+    check("Failed source delete leaves no undo row",
+          r.failed == 1 and r.moved == 0 and r.journal is None and not new_tsvs)
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 2)
+    bad_src = v / "OddStuff" / "o1.md"
+    orig_unlink = Path.unlink
+
+    def _fail_second_unlink(self, *a, **k):
+        if self == bad_src:
+            raise OSError(5, "Input/output error")
+        return orig_unlink(self, *a, **k)
+
+    Path.unlink = _fail_second_unlink  # type: ignore[method-assign]
+    try:
+        r = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.unlink = orig_unlink  # type: ignore[method-assign]
+    rows = Path(r.journal).read_text(encoding="utf-8").splitlines() if r.journal else []
+    check("Failed second delete keeps first undo row and drops failed row",
+          r.moved == 1 and r.failed == 1
+          and rows == ["source\tdestination", "OddStuff/o0.md\tFinance/o0.md"])
+
+# (8) Recovery on an unreadable/missing or empty vault root keeps the entries.
+with tempfile.TemporaryDirectory() as td:
+    missing_vault = Path(td) / "missing_vault"
+    empty_vault = Path(td) / "empty_vault"
+    empty_vault.mkdir()
+    file_vault = Path(td) / "not_a_dir"
+    file_vault.write_text("x", encoding="utf-8")
+    seed = [
+        {"vault": str(missing_vault), "src": "OddStuff/a.md", "dest": "Finance/a.md", "kind": "note"},
+        {"vault": str(empty_vault), "src": "OddStuff/b.md", "dest": "Finance/b.md", "kind": "note"},
+        {"vault": str(file_vault), "src": "OddStuff/c.md", "dest": "Finance/c.md", "kind": "note"},
+    ]
+    PENDING_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PENDING_FILE.write_text(json.dumps(seed), encoding="utf-8")
+    res = [finish_pending_moves(p) for p in (missing_vault, empty_vault, file_vault)]
+    after = json.loads(PENDING_FILE.read_text(encoding="utf-8"))
+    check("Recovery on missing, empty, or non-dir vault root keeps pending entries",
+          res == [0, 0, 0] and after == seed)
 
 suggest = make_keyword_suggester()
 check("Keyword suggester no match → None", suggest("MiscNotes", ["AI", "Programming"]) is None)

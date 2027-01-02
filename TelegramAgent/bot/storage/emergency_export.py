@@ -150,14 +150,19 @@ def mirror_content(note_rel: str, content: str, keep_existing: bool = False) -> 
     return dest.relative_to(export_root()).as_posix()
 
 
-def mirror_move(old_rel: str, new_rel: str) -> None:
+def mirror_move(old_rel: str, new_rel: str) -> bool:
     """Follow a vault move in the export: drop the old note, or move the old folder.
 
-    For a note, call it only once the copy at ``new_rel`` is written. Never raises.
+    For a note, call it only once the copy at ``new_rel`` is written. Returns
+    True when the export now reflects the move (including when no old export
+    copy exists), or False on failure or when the old note was kept because the
+    new copy is missing. Never raises.
     """
     old, new = _safe_export_dest(old_rel), _safe_export_dest(new_rel)
-    if old is None or new is None or old == new:
-        return
+    if old is None or new is None:
+        return False
+    if old == new:
+        return True
     try:
         if old.is_dir():
             for src in [p for p in old.rglob("*") if p.is_file()]:
@@ -167,12 +172,16 @@ def mirror_move(old_rel: str, new_rel: str) -> None:
                     _set_aside(dest)
                 shutil.copy2(src, dest)
             shutil.rmtree(old)
-        elif old.is_file() and new.is_file():
+        elif old.is_file():
+            if not new.is_file():
+                return False
             old.unlink()
         if old.parent != export_root() and old.parent.is_dir() and not any(old.parent.iterdir()):
             old.parent.rmdir()
+        return True
     except OSError as e:
         logger.warning("Emergency export could not follow %s -> %s: %s", old_rel, new_rel, e)
+        return False
 
 
 def save_fallback(note_rel: str, content: str) -> Optional[str]:
