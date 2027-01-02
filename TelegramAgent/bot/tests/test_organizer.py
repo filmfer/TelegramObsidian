@@ -173,21 +173,103 @@ with tempfile.TemporaryDirectory() as td:
 
 with tempfile.TemporaryDirectory() as td:
     v = _sparse_vault(td, 5)
-    orig_write = Path.write_text
+    orig_open = Path.open
 
-    def _broken_write(self, *a, **k):  # simulate a dead rclone mount for the vault
-        if str(self).startswith(str(v)):
+    def _broken_open(self, mode="r", *a, **k):  # dead rclone mount: no writes to the vault
+        if str(self).startswith(str(v)) and mode != "r":
             raise OSError(5, "Input/output error")
-        return orig_write(self, *a, **k)
+        return orig_open(self, mode, *a, **k)
 
-    Path.write_text = _broken_write  # type: ignore[method-assign]
+    Path.open = _broken_open  # type: ignore[method-assign]
     try:
         r = apply_merge_report(str(v), PLAN)
     finally:
-        Path.write_text = orig_write  # type: ignore[method-assign]
+        Path.open = orig_open  # type: ignore[method-assign]
     check("Abort after 3 consecutive errors", r.aborted and r.failed == 3 and r.moved == 0)
     check("Abort: no note lost (all still in source)",
           len(list((v / "OddStuff").glob("*.md"))) == 5)
+
+# ---- PR #13 review: no overwrite, resumable moves, undo list, export follows ----
+EXPORT = Path(os.environ["EMERGENCY_EXPORT_DIR"])
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    (v / "Finance" / "o0.md").write_text("first", encoding="utf-8")
+    (v / "Finance" / "o0-moved.md").write_text("second", encoding="utf-8")
+    r = apply_merge_report(str(v), PLAN)
+    texts = [(v / "Finance" / n).read_text(encoding="utf-8")
+             for n in ("o0.md", "o0-moved.md", "o0-moved-2.md")]
+    check("An existing -moved note is never overwritten",
+          r.moved == 1 and texts[:2] == ["first", "second"] and "body" in texts[2])
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    src = v / "OddStuff" / "o0.md"
+    orig_unlink = Path.unlink
+
+    def _broken_unlink(self, *a, **k):
+        if self == src:
+            raise OSError(5, "Input/output error")
+        return orig_unlink(self, *a, **k)
+
+    Path.unlink = _broken_unlink  # type: ignore[method-assign]
+    try:
+        r1 = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.unlink = orig_unlink  # type: ignore[method-assign]
+    r2 = apply_merge_report(str(v), PLAN)
+    check("A move interrupted before the delete is finished, not duplicated",
+          r1.failed == 1 and r2.moved == 1 and not src.exists()
+          and len(list((v / "Finance").glob("o0*.md"))) == 1)
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 2)
+    (v / "OddStuff" / "Sub").mkdir()
+    (v / "OddStuff" / "Sub" / "s.md").write_text(ODD_NOTE, encoding="utf-8")
+    for rel in ("OddStuff/o0.md", "OddStuff/o1.md", "OddStuff/Sub/s.md"):
+        (EXPORT / rel).parent.mkdir(parents=True, exist_ok=True)
+        (EXPORT / rel).write_text(ODD_NOTE, encoding="utf-8")
+    first = apply_merge_report(str(v), PLAN)
+    check("Export follows moved notes and sub-folders",
+          not (EXPORT / "OddStuff").exists() and (EXPORT / "Finance" / "o1.md").is_file()
+          and (EXPORT / "Finance" / "Sub" / "s.md").is_file())
+    rows = Path(first.journal).read_text(encoding="utf-8").splitlines()
+    check("Undo list has every move", rows == [
+        "source\tdestination", "OddStuff/o0.md\tFinance/o0.md",
+        "OddStuff/o1.md\tFinance/o1.md", "OddStuff/Sub/\tFinance/Sub/"])
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 2)
+    import storage.vault_organizer as vo
+    orig_move, calls = vo._move_note, []
+
+    def _crash(*a):  # the process dies on the second note
+        calls.append(a)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return orig_move(*a)
+
+    before = set(Path(os.environ["ORGANIZE_JOURNAL_DIR"]).glob("*.tsv"))
+    vo._move_note = _crash
+    try:
+        apply_merge_report(str(v), PLAN)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        vo._move_note = orig_move
+    new = set(Path(os.environ["ORGANIZE_JOURNAL_DIR"]).glob("*.tsv")) - before
+    check("An interrupted run keeps its own undo list",
+          len(new) == 1 and "OddStuff/o0.md" in new.pop().read_text(encoding="utf-8"))
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 1)
+    blocker = Path(td) / "file"
+    blocker.write_text("x", encoding="utf-8")
+    good_dir = os.environ["ORGANIZE_JOURNAL_DIR"]
+    os.environ["ORGANIZE_JOURNAL_DIR"] = str(blocker / "journal")
+    r = apply_merge_report(str(v), PLAN)
+    os.environ["ORGANIZE_JOURNAL_DIR"] = good_dir
+    check("Unwritable undo list is reported as missing", r.moved == 1 and r.journal is None)
 
 suggest = make_keyword_suggester()
 check("Keyword suggester no match → None", suggest("MiscNotes", ["AI", "Programming"]) is None)

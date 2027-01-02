@@ -122,15 +122,15 @@ _DETAIL_PATTERNS = (
 )
 
 
+def match_detail_level(caption: Optional[str]) -> Optional[str]:
+    """The detail level a caption names, or None when it names none."""
+    cl = (caption or "").strip().lower()
+    return next((level for level, pattern in _DETAIL_PATTERNS if pattern.search(cl)), None)
+
+
 def derive_detail_level(caption: Optional[str]) -> str:
     """Map a user caption / command to a detail level."""
-    if not caption:
-        return DEFAULT_DETAIL
-    cl = caption.strip().lower()
-    for level, pattern in _DETAIL_PATTERNS:
-        if pattern.search(cl):
-            return level
-    return DEFAULT_DETAIL
+    return match_detail_level(caption) or DEFAULT_DETAIL
 
 
 def _sanitize_component(value: str, fallback: str) -> str:

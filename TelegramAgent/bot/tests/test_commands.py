@@ -446,6 +446,117 @@ def test_attachments_keep_both():
           and (root / second).read_bytes() == b"another picture")
 
 
+# ---- PR #13 review ----
+
+def test_same_size_attachments_keep_both():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d, "scan.pdf")
+        bot.ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+        src.write_bytes(b"AAAA")
+        first = bot._save_attachment(str(src))
+        src.write_bytes(b"BBBB")
+        second = bot._save_attachment(str(src))
+    root = Path(bot.VAULT_PATH)
+    check("same name and size, other content: both kept",
+          first != second and (root / first).read_bytes() == b"AAAA"
+          and (root / second).read_bytes() == b"BBBB")
+
+
+def test_caption_keeps_saved_detail():
+    from types import SimpleNamespace as NS
+    seen = []
+
+    async def job(update, context, document, caption, level, status):
+        seen.append(level)
+
+    async def save(update, context, text, level, *a, **kw):
+        seen.append(level)
+        return True
+
+    async def download(media, folder, **kw):
+        path = Path(folder, "pic.png")
+        path.write_bytes(os.urandom(16))
+        return path
+
+    bot.set_detail_level(CHAT, "precise")
+    try:
+        with patch.object(bot, "_document_job", job), patch.object(bot, "analyze_and_save", save), \
+                patch.object(bot, "_download_telegram_file", download), \
+                patch.object(bot, "vision_extract", AsyncMock(return_value="text")), \
+                patch.object(bot, "_rate_limited_reply", AsyncMock(return_value=False)):
+            for mime in ("application/pdf", "image/png"):
+                for caption in ("Invoice from March", "summary", None):
+                    doc = NS(mime_type=mime, file_size=10, file_name="a.pdf")
+                    run(bot.handle_document(fake_update(document=doc, caption=caption)[0], ctx()))
+    finally:
+        bot.set_detail_level(CHAT, None)
+    check(f"caption without a level keeps the /detail choice, also for images ({seen})",
+          seen == ["precise", "summarize", "precise"] * 2)
+
+
+def test_captioned_audio_queued_first():
+    ds.pending_clear(CHAT)
+    path, during = audio("crash.oga"), []
+
+    async def transcribe(p):
+        during.extend(ds.pending_list(CHAT, "voice"))
+        return "captioned words"
+
+    item = {"content": bot._staging_content(str(path)), "received_at": "t"}
+    with patch.object(bot, "transcribe_audio", transcribe), \
+            patch.object(bot, "analyze_content", AsyncMock(return_value={"title": "N", "content": "c"})):
+        run(bot._process_queue("voice", fake_update()[0], ctx(), now=item))
+    check("captioned audio is in the queue while processed, gone once saved",
+          len(during) == 1 and not ds.pending_list(CHAT, "voice"))
+
+
+def test_owner_commands_without_chat_id():
+    def allowed(ids, chat):
+        update, replies, _ = fake_update("/export", chat=chat)
+        with patch.object(bot, "TELEGRAM_CHAT_ID", None), patch.object(bot, "ALLOWED_IDS", ids):
+            return run(bot._owner_only(update)), replies
+
+    check("no chat id, several users: refused", allowed({42, 7}, 7)[0] is False)
+    check("no chat id, one user: that user is the owner", allowed({42}, 42) == (True, []))
+    check("no chat id, one user: other chats refused", allowed({42}, 7)[0] is False)
+
+
+def test_status_counts_failed_checks():
+    with patch.object(bot, "_last_index_sync", {"errors": 2}):
+        report = run(bot._status_report(CHAT))
+    check("index errors are a problem", "❌ Searchable notes" in report and "All good" not in report)
+    with patch.object(bot, "_last_index_sync", {"errors": 0}), \
+            patch.object(bot, "get_current_model", side_effect=RuntimeError("bad config")):
+        report = run(bot._status_report(CHAT))
+    check("a failed model check is a problem", "❌ AI model" in report and "All good" not in report)
+
+
+def test_organize_callback():
+    from types import SimpleNamespace as NS
+    from storage.vault_organizer import MergeReport
+    edits, calls = [], []
+
+    async def edit(text, **kw):
+        edits.append(text)
+
+    def apply(vault, plan):
+        calls.append(plan)
+        return MergeReport(moved=1)
+
+    update = NS(callback_query=NS(data="org:yes", answer=AsyncMock(), edit_message_text=edit))
+    context = NS(user_data={"organize_plan": [("A", "B", 1)]})
+
+    async def press_twice():
+        await asyncio.gather(bot.organize_callback(update, context),
+                             bot.organize_callback(update, context))
+
+    with patch.object(bot, "apply_merge_report", apply):
+        run(press_twice())
+    check("a double press applies the plan once", len(calls) == 1)
+    check("a missing undo list is not reported as saved",
+          any("could not be saved" in e for e in edits) and not any("saved on the server" in e for e in edits))
+
+
 if __name__ == "__main__":
     bot.init_db()
     for name, fn in list(globals().items()):

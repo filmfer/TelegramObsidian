@@ -18,6 +18,7 @@ operation is a Drive API call. apply_merge is therefore paced and bounded:
 """
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import shutil
@@ -29,7 +30,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
 
-from storage.emergency_export import mirror_content
+from storage.emergency_export import mirror_content, mirror_move
 
 logger = logging.getLogger(__name__)
 
@@ -262,13 +263,31 @@ def _move_note(note: Path, dst_dir: Path, vault: Path, new_category: str,
     new_text = _retag(text, new_category, old_category)
     if new_text is None:
         return None
-    dest = dst_dir / note.name
-    if dest.exists():
-        dest = dst_dir / f"{note.stem}-moved{note.suffix}"
-    dest.write_text(new_text, encoding="utf-8")
+    dest = _write_unique(dst_dir, note, new_text)
     note.unlink()
-    mirror_content(dest.relative_to(vault).as_posix(), new_text)
+    dest_rel = dest.relative_to(vault).as_posix()
+    if mirror_content(dest_rel, new_text):
+        mirror_move(note.relative_to(vault).as_posix(), dest_rel)
     return dest
+
+
+def _write_unique(dst_dir: Path, note: Path, text: str) -> Path:
+    """Write ``text`` under a free name in ``dst_dir``; never replaces another note.
+
+    A file that already holds exactly this text is the result of a move that was
+    interrupted before the source was deleted, so it is reused.
+    """
+    for n in itertools.count():
+        suffix = "" if n == 0 else "-moved" if n == 1 else f"-moved-{n}"
+        dest = dst_dir / f"{note.stem}{suffix}{note.suffix}"
+        try:
+            with dest.open("x", encoding="utf-8") as fh:
+                fh.write(text)
+            return dest
+        except FileExistsError:
+            if dest.is_file() and dest.read_text(encoding="utf-8", errors="ignore") == text:
+                return dest
+    raise AssertionError("unreachable")
 
 
 def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> MergeReport:
@@ -278,7 +297,7 @@ def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> Mer
     budget = _max_notes()
     delay = _delay_s()
     streak = 0
-    journal: List[str] = []
+    journal = _Journal()
 
     def _fail(what: str, e: Exception) -> None:
         nonlocal streak
@@ -317,8 +336,8 @@ def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> Mer
             streak = 0
             if dest is not None:
                 report.moved += 1
-                journal.append(f"{note.relative_to(vault).as_posix()}\t"
-                               f"{dest.relative_to(vault).as_posix()}")
+                journal.add(note.relative_to(vault).as_posix(),
+                            dest.relative_to(vault).as_posix())
             if delay:
                 time.sleep(delay)
 
@@ -343,8 +362,9 @@ def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> Mer
             try:
                 shutil.move(str(sub), str(dest))
                 streak = 0
-                journal.append(f"{sub.relative_to(vault).as_posix()}/\t"
-                               f"{dest.relative_to(vault).as_posix()}/")
+                old_rel, new_rel = (p.relative_to(vault).as_posix() for p in (sub, dest))
+                journal.add(f"{old_rel}/", f"{new_rel}/")
+                mirror_move(old_rel, new_rel)
             except OSError as e:
                 _fail(f"moving sub-folder {sub.relative_to(vault)}", e)
             if delay:
@@ -354,8 +374,8 @@ def apply_merge_report(vault_root: str, plan: List[Tuple[str, str, int]]) -> Mer
         except OSError:
             logger.warning(f"Folder {src_dir} not empty after merge — left in place")
 
-    if journal:
-        report.journal = _write_journal(journal)
+    if journal.used:
+        report.journal = journal.saved_path()
         _append_log(vault, plan, report)
     return report
 
@@ -365,16 +385,46 @@ def apply_merge(vault_root: str, plan: List[Tuple[str, str, int]]) -> int:
     return apply_merge_report(vault_root, plan).moved
 
 
-def _write_journal(lines: List[str]) -> Optional[str]:
-    """Record ``src<TAB>dest`` per move on the local volume (manual undo)."""
-    path = _journal_dir() / f"organize-{datetime.now().strftime('%Y%m%d_%H%M%S')}.tsv"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("source\tdestination\n" + "\n".join(lines) + "\n", encoding="utf-8")
-        return str(path)
-    except OSError as e:
-        logger.warning(f"Could not write organize journal: {e}")
-        return None
+class _Journal:
+    """``src<TAB>dest`` per move on the local volume (manual undo).
+
+    Written move by move, so an interrupted run keeps its undo list, and in a
+    file of its own per run.
+    """
+
+    def __init__(self) -> None:
+        self.used = False
+        self._path: Optional[Path] = None
+        self._complete = True
+
+    def _create(self) -> Path:
+        folder = _journal_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        for n in itertools.count(1):
+            path = folder / f"organize-{stamp}{'' if n == 1 else f'-{n}'}.tsv"
+            try:
+                with path.open("x", encoding="utf-8") as fh:
+                    fh.write("source\tdestination\n")
+                return path
+            except FileExistsError:
+                continue
+        raise AssertionError("unreachable")
+
+    def add(self, src: str, dest: str) -> None:
+        self.used = True
+        try:
+            if self._path is None:
+                self._path = self._create()
+            with self._path.open("a", encoding="utf-8") as fh:
+                fh.write(f"{src}\t{dest}\n")
+        except OSError as e:
+            self._complete = False
+            logger.warning(f"Could not journal {src} -> {dest}: {e}")
+
+    def saved_path(self) -> Optional[str]:
+        """The file, or None when any move is missing from it."""
+        return str(self._path) if self._path and self._complete else None
 
 
 def _append_log(vault: Path, plan: List[Tuple[str, str, int]], report: MergeReport) -> None:
