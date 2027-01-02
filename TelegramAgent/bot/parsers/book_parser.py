@@ -315,7 +315,7 @@ def _is_toc_page(text: str) -> bool:
     """True if a page mostly lists chapter headings (a table of contents)."""
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     headings = sum(1 for ln in lines if _CHAPTER_HEADING.match(ln))
-    return headings >= 5 or (headings >= 3 and headings >= 0.3 * len(lines))
+    return headings >= 3 and headings >= 0.3 * len(lines)
 
 
 def extract_chapters(file_path: str, max_chapters: int = 60) -> List[Dict[str, str]]:

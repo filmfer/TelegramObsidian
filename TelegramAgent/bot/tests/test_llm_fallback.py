@@ -530,16 +530,24 @@ def test_book_summarizer():
         calls = []
 
         async def refusing_chat(prompt, text, max_tokens, max_wait):
-            calls.append(prompt)
+            calls.append((prompt, text))
             return answers[len(calls) - 1], {}
 
         with patch.object(bs, "chat", refusing_chat):
             out = run(bs.summarize_chunk("p", "text"))
         check(f"refusal retried once → {want[:12]!r}",
-              out == want and len(calls) == 2 and calls[1] != calls[0])
+              out == want and calls == [("p", "text"), ("p" + bs._RETRY_NOTE, "text")])
     check("real summaries are not refusals", not any(map(bs.is_refusal, (
         "**Overview** This chapter says sorry, but I can't is a refusal.",
-        "I cannot stress enough… " + "detail " * 300, "", "Sorry tales: an overview"))))
+        "I cannot stress enough… " + "detail " * 300, "", "Sorry, Wrong Number is a thriller.",
+        "I cannot stress enough how useful this is."))))
+    check("other refusal wordings are recognised", all(map(bs.is_refusal, (
+        "Unfortunately, I am unable to provide a summary.", "I cannot fully summarize this.",
+        "It looks like I don't have the chapter text."))))
+    from parsers.book_parser import _is_toc_page
+    check("a chapter page that mentions many sections is not a contents page",
+          not _is_toc_page("Chapter 1: Start\n" + "\n".join(
+              f"Section {n}: Topic\nline one\nline two\nline three" for n in range(1, 7))))
 
     # Table of contents is not a chapter; tabs in headings are cleaned
     import pypdf

@@ -39,13 +39,14 @@ _KEYWORD_LINE = re.compile(r"^\s*KEYWORD:.*$", re.MULTILINE)
 
 # "I'm sorry, but I can't create a summary…" instead of a summary
 _REFUSAL = re.compile(
-    r"^\W*(?:(?:i['’]?m|i am)\s+(?:very\s+|really\s+)?sorry\b|sorry,|i apologi[sz]e\b|unfortunately,?\s+i\b"
-    r"|i\s+(?:can['’]?t|cannot|can not|won['’]?t|am unable|am not able)\b"
-    r"|i['’]m\s+(?:unable|not able)\b)", re.I)
+    r"^.{0,80}?\bi(?:['’]m|\s+am)?\s+(?:"
+    r"(?:can['’]?t|cannot|can not|won['’]?t|unable to|not able to)\s+(?:\w+\s+){0,2}?"
+    r"(?:create|provide|summari[sz]e|generate|write|produce|help|assist|complete|comply|fulfil)"
+    r"|(?:don['’]?t|do not)\s+(?:have|see)\b)", re.I)
 MAX_REFUSAL_CHARS = 1200  # longer answers contain a real summary
 _RETRY_NOTE = (
     "\n\nThe complete text to summarize is in the user message. Summarize whatever is there, "
-    "even if it is short or incomplete. Do not ask for more text and do not apologize."
+    "even if it is short or incomplete. Do not ask for more text."
 )
 NO_SUMMARY = "⚠️ The AI could not summarize this section."
 
