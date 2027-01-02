@@ -139,10 +139,14 @@ def check_duplicate(fingerprint: str) -> Optional[Dict[str, Any]]:
 def record_processed(
     fingerprint: str, source_type: str,
     source_identifier: str, note_path: str,
-) -> None:
-    """Insert a processed item (ignored silently if it already exists)."""
+) -> bool:
+    """Insert a processed item (ignored silently if it already exists).
+
+    Returns True if the row was inserted or already existed, False if
+    fingerprint/note_path is missing or on sqlite3.Error.
+    """
     if not fingerprint or not note_path:
-        return
+        return False
     try:
         with _connect() as conn:
             conn.execute(
@@ -152,8 +156,10 @@ def record_processed(
                 (fingerprint, source_type, source_identifier or "", note_path,
                  datetime.now().isoformat(timespec="seconds")),
             )
+        return True
     except sqlite3.Error as e:
         logger.error(f"Dedup insert failed: {e}")
+        return False
 
 
 def saved_stats(hours: int = 24) -> Tuple[int, Optional[str]]:
@@ -238,8 +244,8 @@ async def acheck_duplicate(fingerprint: str) -> Optional[Dict[str, Any]]:
 async def arecord_processed(
     fingerprint: str, source_type: str,
     source_identifier: str, note_path: str,
-) -> None:
-    await asyncio.to_thread(
+) -> bool:
+    return await asyncio.to_thread(
         record_processed, fingerprint, source_type, source_identifier, note_path
     )
 

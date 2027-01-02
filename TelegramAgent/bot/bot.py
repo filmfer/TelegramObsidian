@@ -99,7 +99,7 @@ from llm.provider import (
     validate_and_autoswitch,
 )
 from log_redaction import install as redact_logs, redact
-from llm.book_summarizer import BOOK_MAX_WAIT, summarize_chapter
+from llm.book_summarizer import BOOK_CHUNK_CHARS, BOOK_MAX_WAIT, summarize_chapter
 from model_menu import (
     model_choice_callback,
     model_tools_callback,
@@ -107,6 +107,8 @@ from model_menu import (
     offer_model_switch,
 )
 from storage.book_progress import (
+    ChapterProgress,
+    chapter_hash,
     clear_progress,
     load_progress,
     progress_key,
@@ -224,7 +226,8 @@ _last_index_sync: Optional[dict] = None  # result of the last note_index_job run
 BOOK_MAX_CHAPTERS = int(os.getenv("BOOK_MAX_CHAPTERS", "60"))
 BOOK_FULLTEXT = os.getenv("BOOK_FULLTEXT", "true").strip().lower() in ("1", "true", "yes")
 BOOK_MAX_CONSECUTIVE_FAILS = 3
-BOOK_MAX_FAILED_RATIO = 0.1  # write the note with placeholders up to 10% failed chapters
+BOOK_MAX_FAILED_RATIO = 0.1  # pause when failed chapters exceed 10% of total
+_active_book_keys: set[str] = set()  # progress keys currently being processed
 # Recent-notes dashboard (silent weekly refresh — no Telegram messages)
 try:
     DASHBOARD_DAYS = max(1, int(os.getenv("DASHBOARD_DAYS", "7")))
@@ -1869,10 +1872,22 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
     """
     title = book_meta.get("title") or "Untitled Book"
     authors = ", ".join(book_meta.get("authors", [])) or "Unknown"
-    if await _reject_duplicate(update, fingerprint, force):
-        return
+    acquired = False
     try:
         raw = clean_book_text(book_meta.get("text", ""))
+        pkey = progress_key(fingerprint, title, len(raw))
+        # Check-and-add without an await in between, so two tasks can't both pass
+        if pkey in _active_book_keys:
+            await _safe_edit(
+                status,
+                f"⏳ “{title}” is already being processed — wait for it to finish; "
+                f"the note will appear when it is done.",
+            )
+            return
+        _active_book_keys.add(pkey)
+        acquired = True
+        if await _reject_duplicate(update, fingerprint, force):
+            return
         if len(raw) < 500:
             await status.edit_text(
                 "❌ Not enough extractable text in this book to build a note.\n"
@@ -1895,9 +1910,21 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
         total = len(chapters)
         logger.info(f"Book '{title}': {len(raw)} chars → {total} chapters/parts")
 
-        # Resume support: finished chapters are checkpointed in data/book_progress/
-        pkey = progress_key(fingerprint, title, len(raw))
-        done = load_progress(pkey)
+        # Resume support: reuse only entries whose content hash and chunk size match
+        ch_hashes = {
+            i: chapter_hash(ch.get("title") or f"Part {i}", ch["text"])
+            for i, ch in enumerate(chapters, 1)
+        }
+        stored = load_progress(pkey)
+        done: dict[int, ChapterProgress] = {
+            i: entry
+            for i, entry in stored.items()
+            if i in ch_hashes
+            and entry.hash == ch_hashes[i]
+            and entry.chunk_chars == BOOK_CHUNK_CHARS
+        }
+        persisted = len(done)
+        last_save_ok = True
         if done:
             await _safe_edit(status, f"📖 Resuming “{title}” — {len(done)}/{total} chapters already done.")
 
@@ -1921,8 +1948,16 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
             await _safe_edit(status, f"📖 Processing “{title}”\n"
                                      f"🧠 Chapter {i}/{total} — {ch_title[:40]}…")
             try:
-                done[i] = await summarize(i, ch)
-                save_progress(pkey, done)
+                done[i] = ChapterProgress(
+                    summary=await summarize(i, ch),
+                    hash=ch_hashes[i],
+                    chunk_chars=BOOK_CHUNK_CHARS,
+                )
+                if save_progress(pkey, done):
+                    persisted = len(done)
+                    last_save_ok = True
+                else:
+                    last_save_ok = False
                 consecutive = 0
             except (ProviderRateLimitError, AllProvidersFailedError) as e:
                 failed.append(i)
@@ -1930,12 +1965,21 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
                 logger.warning("Book '%s' chapter %d failed: %s", title, i,
                                getattr(e, "attempts", None) or e)
                 if consecutive >= BOOK_MAX_CONSECUTIVE_FAILS:
+                    if last_save_ok:
+                        save_note = (
+                            f"✅ {persisted} chapters saved — send the same file again later "
+                            f"to resume where it stopped."
+                        )
+                    else:
+                        save_note = (
+                            f"⚠️ {persisted} chapters saved — progress could not be saved, "
+                            f"so re-sending may not resume from here."
+                        )
                     await _safe_edit(
                         status,
                         f"⏸️ Paused “{title}” at chapter {i}/{total}: every model is "
                         f"unavailable right now (rate limits / quotas).\n"
-                        f"✅ {len(done)} chapters saved — send the same file again later "
-                        f"to resume where it stopped. /models shows model status.",
+                        f"{save_note} /models shows model status.",
                     )
                     return
             await asyncio.sleep(0.5)  # be polite to free-tier rate limits
@@ -1943,26 +1987,45 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
         # Second chance for isolated failures (cool-downs have usually expired by now)
         for i in list(failed):
             try:
-                done[i] = await summarize(i, chapters[i - 1])
-                save_progress(pkey, done)
+                done[i] = ChapterProgress(
+                    summary=await summarize(i, chapters[i - 1]),
+                    hash=ch_hashes[i],
+                    chunk_chars=BOOK_CHUNK_CHARS,
+                )
+                if save_progress(pkey, done):
+                    persisted = len(done)
+                    last_save_ok = True
+                else:
+                    last_save_ok = False
                 failed.remove(i)
             except (ProviderRateLimitError, AllProvidersFailedError) as e:
                 logger.warning("Book '%s' chapter %d failed again: %s", title, i, e)
-        if failed and len(failed) > max(1, int(total * BOOK_MAX_FAILED_RATIO)):
+        if failed and len(failed) > total * BOOK_MAX_FAILED_RATIO:
+            if last_save_ok:
+                save_note = (
+                    f"{persisted} chapters saved — send the same file "
+                    f"again later to finish."
+                )
+            else:
+                save_note = (
+                    f"⚠️ {persisted} chapters saved — progress could not be saved, "
+                    f"so re-sending may not resume from here."
+                )
             await _safe_edit(
                 status,
                 f"⏸️ “{title}”: {len(failed)} of {total} chapters could not be summarized "
-                f"(models unavailable). {len(done)} chapters saved — send the same file "
-                f"again later to finish.",
+                f"(models unavailable). {save_note}",
             )
             return
 
         chapter_notes = [
             {
                 "title": ch.get("title") or f"Part {i}",
-                "summary": done.get(i) or "⚠️ Summary unavailable — every model failed "
-                                          "for this chapter. Re-send the book with "
-                                          "`--force` to retry.",
+                "summary": done[i].summary if i in done else (
+                    "⚠️ Summary unavailable — every model failed "
+                    "for this chapter. Re-send the book with "
+                    "`--force` to retry."
+                ),
             }
             for i, ch in enumerate(chapters, 1)
         ]
@@ -2054,9 +2117,18 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
         if not note_path:
             await status.edit_text("❌ Could not write to Obsidian vault.")
             return
-        if fingerprint:
+        recorded = (
             await arecord_processed(fingerprint, "book", source, note_path)
-        clear_progress(pkey)
+            if fingerprint
+            else True
+        )
+        if not recorded:
+            logger.warning(
+                "Dedup record failed for book '%s' (%s); keeping checkpoint %s",
+                title, note_path, pkey,
+            )
+        if not failed and recorded:
+            clear_progress(pkey)
 
         words = len((note_dict.get("content") or "").split())
         await status.edit_text(
@@ -2087,6 +2159,9 @@ async def _process_book_task(update, book_meta, detail_level, source, attachment
             await status.edit_text("❌ Book processing failed. The error was logged.")
         except Exception:
             pass
+    finally:
+        if acquired:
+            _active_book_keys.discard(pkey)
 
 
 async def analyze_and_save(

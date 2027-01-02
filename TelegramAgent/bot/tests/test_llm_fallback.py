@@ -529,10 +529,16 @@ def test_book_summarizer():
     chunks_tiny = split_into_chunks("a" * 50, max_chars=1)
     check("split_into_chunks(max_chars=1) advances and terminates", len(chunks_tiny) == 50)
 
-    from storage.book_progress import clear_progress, load_progress, progress_key, save_progress
+    from storage.book_progress import (
+        ChapterProgress, clear_progress, load_progress, progress_key, save_progress,
+    )
     key = progress_key("", "Book", 123)
-    save_progress(key, {1: "a", 3: "c"})
-    check("checkpoint round-trip", load_progress(key) == {1: "a", 3: "c"})
+    entries = {
+        1: ChapterProgress(summary="a", hash="h1", chunk_chars=12000),
+        3: ChapterProgress(summary="c", hash="h3", chunk_chars=12000),
+    }
+    check("checkpoint save returns True", save_progress(key, entries) is True)
+    check("checkpoint round-trip", load_progress(key) == entries)
     clear_progress(key)
     check("checkpoint cleared", load_progress(key) == {})
 
@@ -590,6 +596,284 @@ def test_book_resume():
         check("run 2 resumes: chapter 1 not re-summarized", len(calls) >= 1 and all("chapter 1 " not in c for c in calls))
         check("run 2 writes the note", any("Study notes ready" in t for t in st.texts))
         check("checkpoint cleared after success", load_progress(key) == {})
+
+
+def test_book_pipeline_fixes() -> None:
+    import json
+    from types import SimpleNamespace
+    import bot
+    from storage.book_progress import clear_progress, load_progress, progress_key
+    from storage.dedup_store import record_processed
+
+    orig_sleep = asyncio.sleep
+
+    async def fast_sleep(_delay: float = 0) -> None:
+        await orig_sleep(0)
+
+    async def fake_chat(prompt: str, text: str, max_tokens: int = 0, max_wait: float = 0):
+        return (
+            'META_JSON: {"title": "Fix Book — Study Notes", "category": "books", '
+            '"tags": ["book"]}\n\n## 🎯 Synopsis\nGood book.'
+        ), {}
+
+    def make_meta(title: str) -> dict:
+        return {"title": title, "authors": ["A"], "text": "Sentence. " * 100, "path": "fake.epub"}
+
+    def make_chapters(n: int, prefix: str = "body") -> list[dict]:
+        return [{"title": f"Chapter {i}", "text": f"{prefix} chapter {i}"} for i in range(1, n + 1)]
+
+    # (a) Two concurrent _process_book_task calls for the same book
+    fp_a = "fp-concurrent-1"
+    meta_a = make_meta("Concurrent Book")
+    chapters_a = make_chapters(2, "conc")
+    sum_calls_a: list[str] = []
+    write_calls_a: list[dict] = []
+
+    async def fake_sum_a(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        sum_calls_a.append(text)
+        await orig_sleep(0)
+        return f"sum:{text}"
+
+    def fake_write_a(note_dict: dict) -> str:
+        write_calls_a.append(note_dict)
+        return "books/concurrent.md"
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_a), \
+            patch.object(bot, "summarize_chapter", fake_sum_a), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "write_note_to_vault", fake_write_a), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st1, st2 = FakeStatus(), FakeStatus()
+        u1 = SimpleNamespace(message=FakeMessage())
+        u2 = SimpleNamespace(message=FakeMessage())
+
+        async def run_both() -> None:
+            await asyncio.gather(
+                bot._process_book_task(u1, meta_a, "book", "", None, st1, fingerprint=fp_a),
+                bot._process_book_task(u2, meta_a, "book", "", None, st2, fingerprint=fp_a),
+            )
+
+        run(run_both())
+    check("concurrent book: exactly one note written", len(write_calls_a) == 1)
+    check("concurrent book: one summarize_chapter per chapter", len(sum_calls_a) == 2)
+    check("concurrent book: second task notified already processing",
+          any("already being processed" in t for t in st1.texts + st2.texts))
+    check("concurrent book: active key released", not bot._active_book_keys)
+
+    # (b) Active key released after pause and after RuntimeError
+    meta_b = make_meta("Release Book")
+    chapters_b = make_chapters(3, "rel")
+
+    async def fake_sum_pause(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        raise prov.ProviderRateLimitError("busy", retry_in=60)
+
+    async def fake_sum_boom(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        raise RuntimeError("unexpected boom")
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_b), \
+            patch.object(bot, "summarize_chapter", fake_sum_pause), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_b1 = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_b, "book", "", None, st_b1,
+            fingerprint="fp-release-pause",
+        ))
+    check("active key released after pause", not bot._active_book_keys)
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_b), \
+            patch.object(bot, "summarize_chapter", fake_sum_boom), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_b2 = FakeStatus()
+        try:
+            run(bot._process_book_task(
+                SimpleNamespace(message=FakeMessage()), meta_b, "book", "", None, st_b2,
+                fingerprint="fp-release-err",
+            ))
+        except RuntimeError:
+            pass
+    check("active key released after RuntimeError", not bot._active_book_keys)
+
+    # (c) Changed chapter text at same chapter number is re-summarised
+    fp_c = "fp-hash-check"
+    meta_c = make_meta("Hash Book")
+    chapters_c1 = [
+        {"title": "Ch 1", "text": "ch1-original"},
+        {"title": "Ch 2", "text": "ch2-original"},
+        {"title": "Ch 3", "text": "ch3-original"},
+    ]
+    chapters_c2 = [
+        {"title": "Ch 1", "text": "ch1-original"},
+        {"title": "Ch 2", "text": "ch2-edited"},
+        {"title": "Ch 3", "text": "ch3-original"},
+    ]
+    fail_ch3 = [True]
+    called_c: list[str] = []
+
+    async def fake_sum_c(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        called_c.append(text)
+        if fail_ch3[0] and text == "ch3-original":
+            raise prov.ProviderRateLimitError("busy", retry_in=60)
+        return f"summary:{text}"
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_c1), \
+            patch.object(bot, "summarize_chapter", fake_sum_c), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_c, "book", "", None, FakeStatus(),
+            fingerprint=fp_c,
+        ))
+    fail_ch3[0] = False
+    called_c.clear()
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_c2), \
+            patch.object(bot, "summarize_chapter", fake_sum_c), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_c, "book", "", None, FakeStatus(),
+            fingerprint=fp_c,
+        ))
+    check("changed chapter re-summarised; unchanged skipped",
+          "ch1-original" not in called_c
+          and "ch2-edited" in called_c
+          and "ch3-original" in called_c)
+
+    # (d) Old-format checkpoint does not crash and chapter 1 is re-summarised
+    fp_d = "fp-old-format"
+    meta_d = make_meta("Old Format Book")
+    chapters_d = [{"title": "Ch 1", "text": "old-fmt-ch1"}, {"title": "Ch 2", "text": "old-fmt-ch2"}]
+    pkey_d = progress_key(fp_d, meta_d["title"], len(bot.clean_book_text(meta_d["text"])))
+    pfile_d = Path(os.environ["BOOK_PROGRESS_DIR"]) / f"{pkey_d}.json"
+    pfile_d.parent.mkdir(parents=True, exist_ok=True)
+    pfile_d.write_text(json.dumps({"chapters": {"1": "old summary"}}), encoding="utf-8")
+    called_d: list[str] = []
+
+    async def fake_sum_d(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        called_d.append(text)
+        return f"fresh:{text}"
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_d), \
+            patch.object(bot, "summarize_chapter", fake_sum_d), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_d = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_d, "book", "", None, st_d,
+            fingerprint=fp_d,
+        ))
+    check("old-format checkpoint re-summarises chapter 1 without crash",
+          "old-fmt-ch1" in called_d and any("Study notes ready" in t for t in st_d.texts))
+
+    # (e) Failed save wording on pause
+    fp_e = "fp-failed-save"
+    meta_e = make_meta("Failed Save Book")
+    chapters_e = make_chapters(4, "fsave")
+
+    async def fake_sum_e(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        if text.endswith("chapter 1"):
+            return "sum 1"
+        raise prov.ProviderRateLimitError("busy", retry_in=60)
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_e), \
+            patch.object(bot, "summarize_chapter", fake_sum_e), \
+            patch.object(bot, "save_progress", lambda *_a, **_k: False), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_e = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_e, "book", "", None, st_e,
+            fingerprint=fp_e,
+        ))
+    pause_e = st_e.texts[-1] if st_e.texts else ""
+    check("failed save pause warns progress could not be saved (no resume promise)",
+          "progress could not be saved" in pause_e.lower()
+          and "0 chapters saved" in pause_e
+          and "to resume" not in pause_e.lower()
+          and "to finish" not in pause_e.lower())
+
+    # (f) Failed dedup insert keeps checkpoint + record_processed return values
+    fp_f = "fp-failed-dedup"
+    meta_f = make_meta("Failed Dedup Book")
+    chapters_f = make_chapters(2, "fdedup")
+    pkey_f = progress_key(fp_f, meta_f["title"], len(bot.clean_book_text(meta_f["text"])))
+
+    async def fake_sum_ok(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        return f"ok:{text}"
+
+    async def fake_arecord_fail(*_a, **_k) -> bool:
+        return False
+
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_f), \
+            patch.object(bot, "summarize_chapter", fake_sum_ok), \
+            patch.object(bot, "arecord_processed", fake_arecord_fail), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_f = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_f, "book", "", None, st_f,
+            fingerprint=fp_f,
+        ))
+    pfile_f = Path(os.environ["BOOK_PROGRESS_DIR"]) / f"{pkey_f}.json"
+    check("failed dedup insert keeps checkpoint file", pfile_f.exists())
+    clear_progress(pkey_f)
+    check("record_processed returns True on insert",
+          record_processed("fp-dedup-unit-1", "book", "src", "books/u1.md") is True)
+    check("record_processed returns True on re-insert",
+          record_processed("fp-dedup-unit-1", "book", "src", "books/u1.md") is True)
+    check("record_processed returns False on empty fingerprint",
+          record_processed("", "book", "src", "books/u1.md") is False)
+
+    # (g) Threshold: 1 failed of 5 pauses; 1 failed of 10 is accepted (and keeps checkpoint)
+    async def fail_ch3_only(make_prompt, text: str, chunk_chars: int = 0) -> str:
+        if text.endswith("chapter 3"):
+            raise prov.ProviderRateLimitError("busy", retry_in=60)
+        return f"ok:{text}"
+
+    meta_5 = make_meta("Five Chapter Book")
+    chapters_5 = make_chapters(5, "t5")
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_5), \
+            patch.object(bot, "summarize_chapter", fail_ch3_only), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_5 = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_5, "book", "", None, st_5,
+            fingerprint="fp-thresh-5",
+        ))
+    check("threshold: 1 failed of 5 pauses",
+          any("1 of 5 chapters could not be summarized" in t for t in st_5.texts)
+          and not any("Study notes ready" in t for t in st_5.texts))
+
+    fp_10 = "fp-thresh-10"
+    meta_10 = make_meta("Ten Chapter Book")
+    chapters_10 = make_chapters(10, "t10")
+    pkey_10 = progress_key(fp_10, meta_10["title"], len(bot.clean_book_text(meta_10["text"])))
+    with patch.object(asyncio, "sleep", fast_sleep), \
+            patch.object(bot, "extract_chapters", lambda *_a, **_k: chapters_10), \
+            patch.object(bot, "summarize_chapter", fail_ch3_only), \
+            patch.object(bot, "chat", fake_chat), \
+            patch.object(bot, "BOOK_FULLTEXT", False):
+        st_10 = FakeStatus()
+        run(bot._process_book_task(
+            SimpleNamespace(message=FakeMessage()), meta_10, "book", "", None, st_10,
+            fingerprint=fp_10,
+        ))
+    check("threshold: 1 failed of 10 is accepted",
+          any("Study notes ready" in t for t in st_10.texts))
+    check("placeholder note keeps checkpoint for --force retry",
+          len(load_progress(pkey_10)) == 9)
+    clear_progress(pkey_10)
 
 
 # ------------------------------------------------------------ /models UI ---
@@ -662,6 +946,7 @@ def main():
     test_thinking_and_vision()
     test_book_summarizer()
     test_book_resume()
+    test_book_pipeline_fixes()
     test_model_menu()
     print(f"\n{sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
     return 0 if all(ok for _, ok in results) else 1
