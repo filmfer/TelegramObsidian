@@ -160,8 +160,11 @@ def main():
     # ---- Fix 7: /research CommandHandler registration ----
     # Verify the /research command handler is registered (was missing, causing
     # /research <topic> to be silently swallowed by handle_unsupported).
-    bot_src = Path(bot.__file__).read_text()
-    check("/research handler registered in main()", 'CommandHandler("research"' in bot_src)
+    handlers = []
+    bot.register_commands(SimpleNamespace(add_handler=handlers.append))
+    check("/research handler registered in main()",
+          any("research" in h.commands and h.callback is bot.research_command for h in handlers)
+          and "register_commands(app)" in Path(bot.__file__).read_text())
     check("research_command function exists", hasattr(bot, "research_command"))
     check("research_command is callable", callable(bot.research_command))
 

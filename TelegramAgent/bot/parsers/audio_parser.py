@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import mimetypes
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -38,6 +40,32 @@ _GROQ_SAFE_MIME_TYPES = frozenset({
 # pass for the file to skip ffmpeg — OGG/Opus containers (.oga/.opus/.ogg)
 # are intentionally excluded because Groq intermittently rejects them.
 _GROQ_SAFE_EXTENSIONS = frozenset({".mp3", ".wav", ".m4a", ".webm", ".flac"})
+
+
+def _positive_env(name: str, default: int) -> int:
+    try:
+        value = int(os.getenv(name, default))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def video_part_minutes() -> int:
+    return _positive_env("VIDEO_PART_MINUTES", 20)
+
+
+def video_part_max_mb() -> int:
+    return _positive_env("VIDEO_PART_MAX_MB", 15)
+
+
+def video_part_seconds(media_bytes: int = 0, duration: float = 0.0) -> int:
+    """Longest part in seconds: VIDEO_PART_MINUTES, shorter when the media file
+    is over VIDEO_PART_MAX_MB (18 MB with a 15 MB limit gives two parts)."""
+    limit = video_part_minutes() * 60
+    pieces = math.ceil(media_bytes / (video_part_max_mb() * 1024 * 1024))
+    if pieces > 1 and duration > 0:
+        limit = min(limit, max(30, math.ceil(duration / pieces)))
+    return limit
 
 
 class TranscriptionError(Exception):
@@ -359,3 +387,63 @@ async def transcribe_audio_long(
         f"{len(joined)} chars total."
     )
     return joined
+
+
+# ---- Timed parts for long videos ----
+
+PART_FAILED = "(this part could not be transcribed)"
+
+
+async def _transcribe_with_fallback(path: str, language: Optional[str]) -> str:
+    """Groq first, then local Whisper."""
+    try:
+        return (await transcribe_audio(path, language)).strip()
+    except Exception as e:
+        logger.warning(f"Groq failed for {Path(path).name} ({e}) — trying local Whisper.")
+        return (await asyncio.to_thread(transcribe_audio_local, path, language)).strip()
+
+
+async def transcribe_audio_parts(
+    file_path: str,
+    language: Optional[str] = None,
+    progress_cb: Optional[Callable] = None,
+    part_seconds: Optional[int] = None,
+) -> list:
+    """Transcribe into (start_seconds, text) cues; ``progress_cb(message)`` is awaited.
+
+    Splits when the audio is longer than ``part_seconds`` (default
+    VIDEO_PART_MINUTES) or bigger than VIDEO_PART_MAX_MB. A failed segment gets a placeholder; if every segment
+    fails, TranscriptionError is raised.
+    """
+    duration = await asyncio.to_thread(audio_duration_seconds, file_path)
+    part_seconds = part_seconds or video_part_seconds()
+    max_mb = min(video_part_max_mb(), DEFAULT_MAX_GROQ_MB)
+    split = duration > part_seconds + 1 or Path(file_path).stat().st_size > max_mb * 1024 * 1024
+
+    with tempfile.TemporaryDirectory() as tmp:
+        if split:
+            # Segments are re-encoded at 48kbps (6000 B/s); keep 5% headroom.
+            seconds = max(1, min(part_seconds, int(max_mb * 1024 * 1024 * 0.95 / 6000)))
+            try:
+                segments = await asyncio.to_thread(
+                    split_audio_segments, file_path, seconds, tmp
+                )
+            except RuntimeError as e:
+                raise TranscriptionError(str(e))
+        else:
+            seconds, segments = 0, [file_path]
+
+        cues, ok = [], 0
+        for i, segment in enumerate(segments):
+            if progress_cb:
+                await progress_cb(f"🎙 Part {i + 1}/{len(segments)}: transcribing…")
+            try:
+                text = await _transcribe_with_fallback(segment, language)
+                ok += 1
+            except Exception as e:
+                logger.error(f"Segment {i + 1} could not be transcribed: {e}")
+                text, error = PART_FAILED, e
+            cues.append((i * seconds, text))
+    if not ok:
+        raise TranscriptionError(str(error))
+    return cues

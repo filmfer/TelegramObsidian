@@ -16,9 +16,9 @@ import logging
 import os
 import re
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,11 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=15)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def data_dir() -> Path:
+    """Folder of the database: on the server's own volume, not the Drive mount."""
+    return _db_path().parent
 
 
 def init_db() -> None:
@@ -134,10 +139,14 @@ def check_duplicate(fingerprint: str) -> Optional[Dict[str, Any]]:
 def record_processed(
     fingerprint: str, source_type: str,
     source_identifier: str, note_path: str,
-) -> None:
-    """Insert a processed item (ignored silently if it already exists)."""
+) -> bool:
+    """Insert a processed item (ignored silently if it already exists).
+
+    Returns True if the row was inserted or already existed, False if
+    fingerprint/note_path is missing or on sqlite3.Error.
+    """
     if not fingerprint or not note_path:
-        return
+        return False
     try:
         with _connect() as conn:
             conn.execute(
@@ -147,8 +156,21 @@ def record_processed(
                 (fingerprint, source_type, source_identifier or "", note_path,
                  datetime.now().isoformat(timespec="seconds")),
             )
+        return True
     except sqlite3.Error as e:
         logger.error(f"Dedup insert failed: {e}")
+        return False
+
+
+def saved_stats(hours: int = 24) -> Tuple[int, Optional[str]]:
+    """(notes saved in the last `hours`, time of the newest one or None)."""
+    since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    with _connect() as conn:
+        row = conn.execute(
+            "SELECT COUNT(CASE WHEN created_at >= ? THEN 1 END), MAX(created_at) "
+            "FROM processed_items", (since,),
+        ).fetchone()
+    return row[0], row[1]
 
 
 # ---- Pending queue (used by the /text and /voice commands) ----
@@ -222,8 +244,8 @@ async def acheck_duplicate(fingerprint: str) -> Optional[Dict[str, Any]]:
 async def arecord_processed(
     fingerprint: str, source_type: str,
     source_identifier: str, note_path: str,
-) -> None:
-    await asyncio.to_thread(
+) -> bool:
+    return await asyncio.to_thread(
         record_processed, fingerprint, source_type, source_identifier, note_path
     )
 

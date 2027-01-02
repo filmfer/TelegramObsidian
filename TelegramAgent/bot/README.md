@@ -21,6 +21,7 @@ llm/provider.py            litellm multi-provider fallback chain + /models; mode
 llm/analyzer.py            prompts (knowledge/research/video/book) + META_JSON parsing
 parsers/document_parser.py PDF · DOCX · XLSX · TXT · MD · JSON · CSV · EML
 parsers/link_parser.py     3-layer scraper (headers → cloudscraper → jina.ai), SSRF-safe, og:image
+parsers/social_images.py   social-post images: find (HTML/JSON-LD/markdown), download safely, read via vision/OCR
 parsers/book_parser.py     e-book metadata + text (PDF/EPUB/MOBI/AZW/AZW3/AZW4/DJVU/FB2/LIT)
 parsers/audio_parser.py    Groq Whisper transcription
 parsers/video_parser.py    YouTube metadata/transcript; uploaded video → ffmpeg audio
@@ -45,8 +46,9 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 | 📄 Documents: `PDF · DOCX · XLSX · TXT · MD · JSON · CSV · EML` | Full-text extraction → knowledge note |
 | 🔗 Links (`https://…`) | 3-layer scraping chain, SSRF-safe, `og:image` thumbnail |
 | 🧵 X/Twitter threads | Free fxtwitter API → author self-reply thread **+ author's external links fetched and merged** → one note (fallback: generic chain) |
-| 🎬 YouTube / video links | Caption transcript (manual → auto-generated → auto-translated; any URL format incl. `m.`/`music.`/`shorts`/`embed`/`live` and `?si=` params) → summary note with video info + thumbnail |
-| 🎥 Uploaded videos (≤20MB) | Size pre-checked against the Bot API limit → ffmpeg extracts audio → Whisper → summary note |
+| 🖼️ Social posts with images (carousels) | Every image of the post is downloaded (max `SOCIAL_MAX_IMAGES`), its text read (vision → OCR per chunk) and added to the note under *Text from the post's images* (full text also under `## Image text`); the images are attached as a gallery; the reply says "X of N images read" and how many failed. See *Social posts* below. |
+| 🎬 YouTube / video links | Caption transcript (manual → auto-generated → auto-translated; any URL format incl. `m.`/`music.`/`shorts`/`embed`/`live` and `?si=` params); where YouTube blocks captions (most servers), Gemini transcribes the public link directly (`GEMINI_API_KEY`) → summary note with video info + thumbnail; videos over `VIDEO_PART_MINUTES` are summarised part by part into one note with the full transcript |
+| 🎥 Uploaded videos (≤20MB) | Size pre-checked against the Bot API limit → ffmpeg extracts audio → Whisper → summary note; long or large videos (`VIDEO_PART_MINUTES` / `VIDEO_PART_MAX_MB`) is processed in parts into one note |
 | 📖 E-books: `EPUB · MOBI · AZW/AZW3/AZW4 · DJVU · FB2 · LIT · PDF` | Real chapters detected (EPUB/FB2 TOC, PDF headings) → detailed per-chapter summaries → multi-page study note + the complete book saved as Markdown (background, live progress) |
 | 📧 Email files (`.eml`) | Parsed → knowledge note |
 | 💭 Plain text | Queued → `/text` merges into one structured note |
@@ -57,6 +59,9 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 
 ### Detail levels (caption or command)
 
+`/detail` shows the current level with one button per level; `/detail precise` sets it directly.
+The choice is saved per chat (`data/config.json`) and survives restarts. The old commands below still work.
+
 | Command | Output |
 |---|---|
 | `/summarize` | Quick-reference overview |
@@ -66,6 +71,17 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 | `/book` | Deep book mode: chapter-by-chapter summaries + full-text Markdown (background) |
 | `/handwritten` ⚠️ | Handwritten photo → **verbatim** transcription (pt-PT), title + categories only — content untouched *(under development)* |
 | `/learn` ⚠️ | Teach the bot your handwriting: photo + correct text → used as few-shot reference *(under development)* |
+
+### Social posts with images
+
+| Site | Support |
+|---|---|
+| X / Twitter | Reliable — photos of the tweet, the author's self-reply thread and the quoted tweet (videos are skipped) |
+| Threads, Instagram, Facebook, LinkedIn | **Best effort** — these sites hide images behind a login and the bot never logs in, so often nothing (or only a preview image) is available |
+| Reddit, Pinterest, TikTok, Bluesky | Best effort (og/twitter images, JSON-LD, `<img>`/srcset) |
+
+For the best-effort sites, send screenshots as an **album with caption `/image`** instead.
+Images under 200×200 px, avatars/icons/emoji, duplicates, files over 10 MB and non-images are skipped.
 
 ### Book notes (v1.5)
 
@@ -89,22 +105,32 @@ and `BOOK_FULLTEXT` in `.env`.
 
 ### Commands
 
+`/help` lists these by section, `/help <command>` shows usage and an example, and the same list
+fills Telegram's command menu. The single source is `commands_registry.py`.
+
 | Command | Action |
 |---|---|
-| `/text` | Turn every queued text message into **one** note |
-| `/voice` · `/audio` | **One function, two names** — transcribe every queued audio into **one** note; as a **caption** on a voice message or audio file it transcribes immediately (identical for both) |
-| `/queue` | See what's waiting (items expire after `PENDING_QUEUE_TTL_HOURS`, default 24h) |
-| `/disk` | Check vault disk usage & warnings if space < 20% |
-| `/vault` | Verify vault sync health — mount status, write test, disk space, recent notes |
+| **Create notes** | |
+| `/detail [level]` | Choose how detailed notes are (aliases `/summarize` `/detailed` `/precise` `/raw` `/book` `/handwritten`) |
+| `/learn` ⚠️ | Teach the bot your handwriting: photo with caption `/learn` + correct text *(under development)* |
+| `/queue` | Preview what is waiting, with buttons to create the note or clear the queue |
 | `/research <topic>` | Deep web research with cited sources |
+| `/text` | Turn every queued text message into **one** note |
+| `/voice` (alias `/audio`) | Transcribe every queued audio into **one** note; as a **caption** on a voice message or audio file it transcribes immediately |
+| **Search your notes** | |
+| `/ask <question>` | Answer from your vault via a local search index (optional `#Folder` first); reply to an answer to follow up. Private folders are never sent to an AI model |
+| `/colors <style>` | List palettes, fonts and design ideas (hex codes as written in your notes) |
+| `/dashboard` | Rebuild `Recent Notes.md` at the vault root (also refreshed weekly, silently) |
+| `/find <words>` | Search the notes index only (no AI), top 10 titles + paths |
+| `/tools <need>` | List tools/apps and links found in your notes |
+| **Maintenance** | |
+| `/export` | Copy the whole vault to the server's persistent volume (owner chat only) |
 | `/models` | List working LLM models, tap to switch instantly |
-| `/organize preview` | Show which sparse category folders would be merged (keyword rules + manual taxonomy; sub-folders preserved) |
-| `/organize` | Propose merges → confirm via inline keyboard → applies with a git commit; sub-category folders move intact under the target |
-| `/image` *(caption on a photo or album)* | **Detailed image analysis** like the link flow — every original image embedded as a gallery in the note; free vision models first, paid Gemini as automatic fallback; your active text model is restored afterwards |
-| `/handwritten` ⚠️ | Handwritten photo → verbatim transcription (pt-PT) *(under development)* |
-| `/learn` ⚠️ | Teach the bot your handwriting: photo + correct text → few-shot reference *(under development)* |
-| `/dashboard` | Rebuild `Recent Notes.md` at the vault root — newest notes per category (auto-refreshed weekly, silently) |
-| `/start` · `/help` | Full usage guide |
+| `/organize [preview]` | Propose merges of sparse category folders → confirm with a button; `preview` only shows the plan |
+| `/status` | One health report (owner chat only), see below. Aliases `/vault` `/vaultsync` `/syncstatus` `/disk` |
+
+Captions, not commands: `/image` on a photo or album gives a **detailed image analysis** with every
+original image embedded as a gallery; `handwritten` transcribes handwriting.
 
 ### Never lose work
 
@@ -113,7 +139,8 @@ and `BOOK_FULLTEXT` in `.env`.
   Override per-send with `--force` in the caption/message.
 - **Queues survive restarts** — `/text` and `/voice` items live in SQLite
   and expire after `PENDING_QUEUE_TTL_HOURS` (default 24h).
-  Queue auto-clears after success or failure — no stuck items.
+  Items leave a queue only when they are in a note (or were already saved); after any
+  failure they stay for another try, until they expire.
 - **10-minute hard cap** — every heavy task has a deadline with a
   "still working" checkpoint; runaway jobs are cancelled cleanly.
 - **Download resilience** — file downloads retry on transient network errors
@@ -129,7 +156,7 @@ and `BOOK_FULLTEXT` in `.env`.
 |---|---|
 | "Something went wrong" on upload | Check `logs/bot.log` for the actual error. Run `/models` to verify AI providers. |
 | "Could not download the file" | Transient network error — the bot auto-retries. Check server outbound connectivity. |
-| Queue stuck at N items | Queues auto-clean after processing. Send the command again to force processing. |
+| Queue stuck at N items | Failed items are kept for retry: send `/text` or `/voice` again, or clear them with `/queue`. |
 | "Could not extract book metadata" | PDF may be encrypted or image-only. Try a text-based PDF or send without `/book`. |
 | Handwriting inaccurate | Use `/learn` first: photo with caption `/learn`, then type correct text in next message. |
 | LLM quota exhausted | Run `/models`. The bot auto-switches to a working free model on quota errors. |
@@ -138,13 +165,14 @@ and `BOOK_FULLTEXT` in `.env`.
 
 ## Vault sync scripts
 
-### `/vault` command (in-bot)
+### `/status` command (in-bot)
 
-Run `/vault` in Telegram to check:
-- Vault accessible (items count)
-- Write test (can the container write?)
-- Disk space (free/total/used %)
-- Notes created in last 24h
+Run `/status` in Telegram. Every check has its own 10 s limit, so a hanging Drive mount is
+reported as "not responding" instead of freezing the bot:
+- Vault mounted, and a write test
+- Notes saved in the last 24 h, searchable notes, queued items, emergency copies
+- Free disk on the server's own volume
+- Risky folders in the vault, current AI model
 
 ### `vault-health.sh` (host)
 
@@ -173,7 +201,7 @@ Full diagnostic with 14 detailed checks including PATH MISMATCH detection betwee
 | `Transport endpoint is not connected` | Bind mount went stale: the rclone mount underneath was restarted while the container kept the old FUSE handle | `docker compose up -d --force-recreate` (or `bash vault-health.sh --fix`) **after** the rclone mount is up |
 | `.env` change has no effect after `docker compose restart` | `restart` does **not** re-read `env_file` — the container keeps its old environment | Use `docker compose up -d --force-recreate` whenever `.env` changes |
 | Variable set but bot behaves as if unset | Duplicate keys in `.env` — **the last occurrence wins** (and a leftover placeholder like `TELEGRAM_CHAT_ID=<TEU_ID_AQUI>` silently breaks the guard) | `grep -n VAR .env` → keep exactly one line; `sed -i '/^VAR=/d' .env && echo "VAR=value" >> .env` |
-| `/vault` or other commands silently dead | Container was mid-rebuild (polling offline), or a **second bot instance** elsewhere is consuming the same token's updates | Check `docker ps -a` for duplicates; `curl api.telegram.org/bot$TOKEN/getWebhookInfo` and confirm no other host polls the token |
+| `/status` or other commands silently dead | Container was mid-rebuild (polling offline), or a **second bot instance** elsewhere is consuming the same token's updates | Check `docker ps -a` for duplicates; `curl api.telegram.org/bot$TOKEN/getWebhookInfo` and confirm no other host polls the token |
 
 **Golden rule:** order of operations after a reboot or rclone restart is
 **rclone mount up → then recreate the container** — never the reverse.
@@ -263,6 +291,8 @@ cd TelegramAgent/bot && docker compose up -d --build
   (private/reserved IP ranges blocked, DNS-resolved)
 - Path-traversal sanitization on every vault write and category name
 - `defusedxml` for untrusted XML (e-books, emails)
+- **Sender allowlist** — every update from an id outside `TELEGRAM_CHAT_ID` / `TELEGRAM_ALLOWED_USERS` is dropped silently (checked by sender id, so listing a group does not admit its members); the bot refuses to start without one (unless `ALLOW_ANY_USER=true`, which overrides the allowlist even when ids are configured)
+- Generic error replies to the user; exception details only in `logs/bot.log`
 - Per-user cooldown + Telegram `AIORateLimiter`
 - Non-root container user, no inbound ports (outbound polling only)
 
@@ -274,9 +304,24 @@ cd TelegramAgent/bot && docker compose up -d --build
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | — | **required** |
 | `GEMINI_API_KEY` / `GROQ_API_KEY` / `OPENROUTER_API_KEY` / `OLLAMA_HOST` | — | LLM providers (at least one) |
-| `LLM_MODEL` | `gemini/gemini-flash-latest` | preferred model (litellm format) |
-| `LLM_FALLBACKS` | see example | comma-separated fallback chain |
-| `TELEGRAM_CHAT_ID` | — | **your** chat id — restricts `/vault` to you and enables proactive disk alerts; **unset = `/vault` open to anyone and alerts off** |
+| `LLM_MODEL` | `gemini/gemini-4-hydrogen` | first-choice model (litellm format), or `auto` = best free model first |
+| `LLM_FALLBACKS` | — | optional models tried right after `LLM_MODEL`; the free pool is appended automatically |
+| `LLM_PAID_DAILY_LIMIT` | `0` | max automatic calls per UTC day to paid/non-free fallbacks (`0` = never automatic; explicit first choice is never counted) |
+| `MODEL_REFRESH_HOURS` | `24` | daily model catalog refresh & probe interval in hours (`0` disables) |
+| `LLM_FREE_MODELS` | — | pin your own free-pool order (tried first within the pool) |
+| `LLM_FREE_POOL_MAX` | `10` | max free models tried per request |
+| `LLM_INTERACTIVE_MAX_WAIT` | `60` | seconds a note waits for a per-minute rate limit to reset |
+| `LLM_RATE_LIMIT_COOLDOWN` / `LLM_QUOTA_COOLDOWN` | `60` / `3600` | how long a rate-limited / quota-exhausted model is skipped |
+| `VIDEO_PART_MINUTES` | `20` | longest part of a long video (each part transcribed and summarised separately, one note) |
+| `VIDEO_PART_MAX_MB` | `15` | media files bigger than this are also split into parts |
+| `BOOK_CHUNK_CHARS` | `12000` | chapter text per LLM call (long chapters → parts; auto-halved on size errors) |
+| `BOOK_CHAPTER_MAX_TOKENS` | `1800` | output budget per chapter part |
+| `BOOK_MAX_WAIT_SECONDS` | `180` | per-chapter wait for rate limits before it counts as failed |
+| `BOOK_PROGRESS_DIR` | `data/book_progress` | finished-chapter checkpoints (re-send a paused book to resume) |
+| `TELEGRAM_CHAT_ID` | — | **required** — your chat id: always in the sender allowlist, receives proactive disk alerts |
+| `TELEGRAM_ALLOWED_USERS` | — | extra allowed Telegram user ids, comma-separated |
+| `ALLOW_ANY_USER` | `false` | `true` disables the allowlist (public bot) — not recommended |
+| `AGENT_CONFIG_PATH` | `data/config.json` | runtime state (chosen model, catalog); lives in the `agent-data` volume so it survives rebuilds |
 | `OBSIDIAN_VAULT_PATH` | `/data/vault` | vault path **inside** the container — **must** be set; without it notes are lost on rebuild |
 | `OBSIDIAN_VAULT_HOST_PATH` | `/srv/obsidian-vault` | host path bind-mounted into the container (where rclone mounts Google Drive) |
 | `DEDUP_DB_PATH` | `data/agent.db` | SQLite dedup + queue store |
@@ -289,7 +334,9 @@ cd TelegramAgent/bot && docker compose up -d --build
 | `CATEGORY_TAXONOMY_PATH` | `config/category_taxonomy.yaml` | `/organize` rules |
 | `DASHBOARD_DAYS` | `7` | window for the auto-generated `Recent Notes.md` |
 | `X_THREAD_MAX_LINKS` | `3` | max external links followed inside an X/Twitter thread |
-| `VISION_MODEL` | auto-pick (`zai/glm-4v-flash` → Groq llama-vision → OpenRouter qwen-vl) | LLM with image support for photo/album ingestion; falls back to Tesseract OCR |
+| `VISION_MODEL` | auto-pick (Gemini 3.5 Flash-Lite → Groq Qwen 3.8 → other free Gemini models) | LLM with image support for photo/album ingestion; falls back to Tesseract OCR |
+| `VISION_TIMEOUT_SECONDS` | `60` | per-model timeout of one vision call (free Gemini vision models are tried first) |
+| `SOCIAL_MAX_IMAGES` | `20` | max images downloaded and read per social post |
 | `HANDWRITTEN_LANG` | `pt-PT` | language hint for handwritten transcription ⚠️ dev |
 | `OCR_LANG` | `por` | Tesseract language for the handwriting OCR fallback |
 | `HANDWRITING_REF_DIR` | `data/handwriting_ref` | `/learn` few-shot samples (persist in the Docker volume) |
@@ -309,7 +356,7 @@ cd TelegramAgent/bot && docker compose up -d --build
 | Notes written but DB/Drive never syncs; `ls` shows **`Input/output error`** on the mount | The rclone mount has **no VFS cache** — writes don't settle. Fix the unit: add `--vfs-cache-mode writes --buffer-size 64M --vfs-read-ahead 128M --dir-cache-time 1m` to `ExecStart` and `systemctl restart`. No re-auth needed. |
 | `/organize` finds no candidates | All folders are at/above `threshold` or protected — tune `config/category_taxonomy.yaml`. |
 | Voice note gets no answer | Check `GROQ_API_KEY` (Whisper); transcription errors are always reported. |
-| `/disk` | Manual disk report. Proactive alert + inline note warning when free space < `DISK_WARN_THRESHOLD_PCT`%. |
+| Low disk | `/status` reports the server's disk. Proactive alert + inline note warning when free space < `DISK_WARN_THRESHOLD_PCT`%. |
 | Handwritten note transcribed poorly ⚠️ | Feature under development. Retrain with `/learn` (photo → correct text); each sample improves future transcriptions. Illegible words appear as `[?]`. |
 | File rejected with "20MB" message | Telegram's Bot API caps bot downloads at 20MB. The bot now detects this **before** downloading. Compress/split the file or send a platform link instead. |
 | `/queue` shows items but note already created | Fixed in v1.10.1 — items are cleared atomically by ID on success **or** duplicate. If it persists: `docker compose logs telegram-agent | grep 'Queue\\['` shows the lifecycle (added → processing → cleared). |

@@ -66,32 +66,59 @@ async def parse_link_with_meta(url: str) -> tuple[str | None, str | None]:
     SSRF-safe: blocks private/reserved IP ranges.
     Returns (text, og_image_url) — og_image may be None even on success.
     """
+    text, og_image, _ = await _parse_link_full(url, collect_images=False)
+    return text, og_image
+
+
+async def parse_link_with_images(
+    url: str,
+) -> tuple[str | None, str | None, list[str]]:
+    """Like parse_link_with_meta, plus candidate image URLs found on the page
+    (og/twitter meta, JSON-LD, <img>/srcset, Jina markdown images)."""
+    return await _parse_link_full(url, collect_images=True)
+
+
+async def _parse_link_full(
+    url: str, collect_images: bool
+) -> tuple[str | None, str | None, list[str]]:
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https"):
         logger.warning(f"Unsupported URL scheme: {url}")
-        return None, None
+        return None, None, []
     if not parsed.hostname:
         logger.warning(f"Missing hostname: {url}")
-        return None, None
+        return None, None, []
     if _is_blocked(parsed.hostname):
-        return None, None
+        return None, None, []
+
+    images: list[str] = []
+
+    def _html_images(page: str) -> list[str]:
+        if not collect_images:
+            return []
+        from parsers.social_images import extract_html_image_urls  # lazy: import cycle
+        return extract_html_image_urls(page, url)
 
     # Layer 1 + 2: fetch HTML, then extract main content
     html = await _fetch_httpx(url) or await _fetch_cloudscraper(url)
     if html:
+        images = _html_images(html)
         try:
             text = extract(html)
             if text and text.strip():
                 logger.info(f"Scraped {url} ({len(text)} chars)")
-                return text.strip(), _extract_og_image(html, url)
+                return text.strip(), _extract_og_image(html, url), images
         except Exception as e:
             logger.error(f"trafilatura extraction failed for {url}: {e}")
 
     # Layer 3: Jina Reader — renders JS, bypasses most blocks, returns markdown
     md = await _fetch_jina(url)
     if md:
-        return md.strip(), None
-    return None, None
+        if collect_images:
+            from parsers.social_images import extract_markdown_image_urls
+            images = images + extract_markdown_image_urls(md, url)
+        return md.strip(), None, images
+    return None, None, images
 
 
 def _extract_og_image(html: str, base_url: str) -> str | None:
