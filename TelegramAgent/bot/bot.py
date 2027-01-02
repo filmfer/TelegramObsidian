@@ -26,8 +26,14 @@ from telegram.ext import (
 from access_control import load_allowed_ids, make_guard, require_allowlist
 
 from parsers.document_parser import parse_document
-from parsers.link_parser import parse_link, parse_link_with_meta, download_thumbnail
-from parsers.x_thread import fetch_x_thread, is_x_url
+from parsers.link_parser import parse_link, parse_link_with_meta, parse_link_with_images, download_thumbnail
+from parsers.x_thread import fetch_x_thread_full, is_x_url
+from parsers.social_images import (
+    combine_post_text,
+    dedupe_urls,
+    is_social_url,
+    read_post_images,
+)
 from parsers.book_parser import (
     book_to_markdown,
     clean_book_text,
@@ -952,7 +958,9 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await _process_youtube(update, context, text)
             return
         status = StatusMessage(await update.message.reply_text("🔄 Reading link…"))
-        await run_with_deadline(status, _link_job(update, context, text, status))
+        # social posts read many images: they get a longer deadline
+        kw = {"timeout": SOCIAL_JOB_TIMEOUT} if is_social_url(text) else {}
+        await run_with_deadline(status, _link_job(update, context, text, status), **kw)
         return
 
     # --- Queue plain text for /text (Task 4): nothing is lost, user batches ---
@@ -1255,38 +1263,87 @@ async def organize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
 
+SOCIAL_JOB_TIMEOUT = 1500  # s: download + 20 images in chunks of 4 (2 at a time) + note
+SOCIAL_SAVE_MARGIN = 420    # s kept free for analysis + saving after the images
+
+
 async def _link_job(update, context, url, status):
-    """Scrape a public URL and turn it into a knowledge note (under deadline)."""
+    """Scrape a public URL and turn it into a knowledge note (under deadline).
+
+    Social posts additionally download every image of the post, read their
+    text (vision → OCR) and attach the images to the note.
+    """
+    started = time.monotonic()
     content, og_image = None, None
     source_type = "link"
+    social = is_social_url(url)
+    image_urls: List[str] = []
+    # Check before downloading: a repeat must not spend quota or leave attachments.
+    if social and await _reject_duplicate(update, compute_url_fingerprint(url), _wants_force(url)):
+        return
     # X/Twitter first: fxtwitter thread (author self-replies + author's links)
     if is_x_url(url):
         try:
-            content, og_image = await fetch_x_thread(url)
+            content, og_image, image_urls = await fetch_x_thread_full(url)
             if content:
                 source_type = "x-thread"
         except Exception as e:
             logger.warning(f"X thread fetch failed for {url}: {e} — generic scrape fallback")
-            content, og_image = None, None
+            content, og_image, image_urls = None, None, []
     if not content:
-        content, og_image = await parse_link_with_meta(url)
-    if not content:
-        await status.fail(
-            "Could not read the link (it may block bots).\n"
-            "Tip: copy the page text and send it here instead — I'll turn it into a note."
+        if social:
+            content, og_image, image_urls = await parse_link_with_images(url)
+        else:
+            content, og_image = await parse_link_with_meta(url)
+
+    stage = None
+    try:
+        images = None
+        attachments: List[str] = []
+        if social and image_urls:
+            n_found = len(dedupe_urls(image_urls))
+            await status.update(f"🖼️ Reading {n_found} images…")
+            stage = Path(tempfile.mkdtemp(prefix="social_"))
+            try:
+                images = await read_post_images(
+                    image_urls, stage,
+                    deadline=started + SOCIAL_JOB_TIMEOUT - SOCIAL_SAVE_MARGIN,
+                    prefix=f"social-{hashlib.sha1(url.encode()).hexdigest()[:10]}-",
+                )
+                attachments = _save_attachments(images.paths)
+            except Exception as e:
+                logger.error("Reading post images failed for %s: %s", url, e)
+        image_section = images.section() if images else ""
+        if not content and not image_section:
+            await status.fail(
+                "Could not read the link (it may block bots).\n"
+                "Tip: copy the page text and send it here instead — I'll turn it into a note."
+                + ("\nThe post's images could not be read either. Send them as an album "
+                   "with caption /image." if social else "")
+            )
+            return
+        # Image text goes last; if too long, linked resources are trimmed first.
+        llm_text = combine_post_text(content or "", image_section) if image_section else content
+        thumb_rel = "" if attachments else await _fetch_thumbnail(
+            og_image, hashlib.sha1(url.encode()).hexdigest()[:16]
         )
-        return
-    thumb_rel = await _fetch_thumbnail(
-        og_image, hashlib.sha1(url.encode()).hexdigest()[:16]
-    )
-    detail = context.user_data.get("detail_level") or "summarize"
-    await analyze_and_save(
-        update, context, content, detail,
-        source=url, source_type=source_type, source_kind="document",
-        fingerprint=compute_url_fingerprint(url),
-        force=_wants_force(url),
-        thumbnail=thumb_rel,
-    )
+        detail = context.user_data.get("detail_level") or "summarize"
+        result = await analyze_and_save(
+            update, context, llm_text, detail,
+            source=url, source_type=source_type, source_kind="document",
+            fingerprint=compute_url_fingerprint(url),
+            force=_wants_force(url),
+            thumbnail=thumb_rel,
+            attachment=attachments[0] if attachments else None,
+            attachments=attachments,
+            raw_text=images.raw_text() if images and detail != "raw" else "",
+            raw_heading="Image text",
+        )
+        if images and images.found and result is True:
+            await update.message.reply_text(images.summary())
+    finally:
+        if stage is not None:
+            shutil.rmtree(stage, ignore_errors=True)
 
 
 async def _text_note_job(update, context, text, detail, status):
@@ -1925,6 +1982,7 @@ async def analyze_and_save(
     thumbnail: str = "",
     attachments: Optional[List[str]] = None,
     raw_text: str = "",
+    raw_heading: str = "📜 Full Transcription",
 ):
     """Run AI analysis and persist the resulting knowledge note.
 
@@ -1993,7 +2051,7 @@ async def analyze_and_save(
             with open(note_file, "a", encoding="utf-8") as f:
                 f.write(
                     "\n\n---\n\n"
-                    "## 📜 Full Transcription\n\n"
+                    f"## {raw_heading}\n\n"
                     f"{raw_text.strip()}\n"
                 )
             logger.info("Appended raw transcript (%d chars) to %s",

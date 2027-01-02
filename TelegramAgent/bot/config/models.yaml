@@ -13,8 +13,11 @@ free:
     vision: true
   - id: gemini/gemini-3.5-flash-lite
     ctx: 1048576
+    vision: true
   - id: groq/llama-3.3-70b-versatile
   - id: groq/openai/gpt-oss-120b
+  - id: groq/qwen/qwen3.8-27b
+    vision: true
   - id: zai/glm-4.5-flash
     ctx: 128000
   - id: zai/glm-4-flash

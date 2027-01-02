@@ -15,7 +15,7 @@ import logging
 import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from telegram import Message, Update
 
@@ -61,12 +61,14 @@ class StatusMessage:
         await self.update(f"❌ {reason}")
 
 
-async def run_with_deadline(status: StatusMessage, coro: Any) -> Any:
+async def run_with_deadline(status: StatusMessage, coro: Any, timeout: Optional[int] = None) -> Any:
     """Await `coro` with a warning checkpoint and a hard timeout.
 
+    `timeout` (seconds) overrides TASK_TIMEOUT_SECONDS for long jobs.
     Returns TIMEOUT sentinel if cancelled; otherwise re-raises the
     coroutine's exception or returns its result.
     """
+    total = timeout or TASK_TIMEOUT_SECONDS
     task = asyncio.ensure_future(coro)
     done, _ = await asyncio.wait({task}, timeout=TASK_WARN_SECONDS)
     if not done:
@@ -74,7 +76,7 @@ async def run_with_deadline(status: StatusMessage, coro: Any) -> Any:
             "⏳ Still working — this one is taking longer than usual, hang tight…"
         )
         done, _ = await asyncio.wait(
-            {task}, timeout=max(TASK_TIMEOUT_SECONDS - TASK_WARN_SECONDS, 1)
+            {task}, timeout=max(total - TASK_WARN_SECONDS, 1)
         )
     if not done:
         task.cancel()
@@ -82,8 +84,9 @@ async def run_with_deadline(status: StatusMessage, coro: Any) -> Any:
             await task
         except BaseException:  # noqa: BLE001 — cancellation cleanup
             pass
+        minutes = total // 60 if timeout else 10
         await status.update(
-            "⏱️ This task took over 10 minutes and was cancelled.\n"
+            f"⏱️ This task took over {minutes} minutes and was cancelled.\n"
             "Try again — if it persists, the file may be too large or complex."
         )
         return TIMEOUT

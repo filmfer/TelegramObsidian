@@ -131,7 +131,7 @@ def test_registry():
           "gemini/gemini-4-neon" in reg["paid"])
     check("gemini-4 context is 1048576", context_for("gemini/gemini-4-hydrogen") == 1048576)
     check("gemini-4-hydrogen is vision", is_vision("gemini/gemini-4-hydrogen"))
-    check("gemini-3.5-flash-lite is not vision", not is_vision("gemini/gemini-3.5-flash-lite"))
+    check("gemini-3.5-flash-lite is vision", is_vision("gemini/gemini-3.5-flash-lite"))
 
     with tempfile.TemporaryDirectory() as td:
         ov = Path(td) / "models.yaml"
