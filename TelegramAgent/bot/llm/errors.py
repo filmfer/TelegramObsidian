@@ -18,10 +18,14 @@ error and Gemini reports daily vs per-minute quota only in the message text.
 """
 from __future__ import annotations
 
+import asyncio
+import dataclasses
 import re
 from dataclasses import dataclass
 from enum import Enum
 from typing import Optional
+
+import httpx
 
 
 class ErrorKind(str, Enum):
@@ -41,6 +45,7 @@ class ClassifiedError:
     retry_after: Optional[float] = None  # seconds, when the provider said so
     token_limit: Optional[int] = None    # provider-stated request token cap
     message: str = ""
+    timeout: bool = False                # the call timed out (same model won't help)
 
 
 _TOO_LARGE = (
@@ -112,8 +117,23 @@ def _has(text: str, needles) -> bool:
     return any(n in text for n in needles)
 
 
+def _is_timeout(exc: BaseException, text: str) -> bool:
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError, httpx.TimeoutException)):
+        return True
+    name = type(exc).__name__
+    return name in ("Timeout", "TimeoutError", "ReadTimeout", "ConnectTimeout") \
+        or "timed out" in text or "timeout" in text
+
+
 def classify_error(exc: BaseException) -> ClassifiedError:
     """Map any provider exception to an ErrorKind (+ retry hint / token cap)."""
+    err = _classify(exc)
+    if err.kind is ErrorKind.TRANSIENT and _is_timeout(exc, f"{type(exc).__name__}: {exc}".lower()):
+        return dataclasses.replace(err, timeout=True)
+    return err
+
+
+def _classify(exc: BaseException) -> ClassifiedError:
     text = f"{type(exc).__name__}: {exc}".lower()
     status = _status(exc)
     msg = str(exc)[:300]

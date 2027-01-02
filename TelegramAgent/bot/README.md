@@ -97,6 +97,10 @@ and `BOOK_FULLTEXT` in `.env`.
 | `/disk` | Check vault disk usage & warnings if space < 20% |
 | `/vault` | Verify vault sync health — mount status, write test, disk space, recent notes |
 | `/research <topic>` | Deep web research with cited sources |
+| `/ask <question>` | Answer from your vault via a local search index (optional `#Folder` first); reply to an answer to follow up. Private folders are never sent to an AI model |
+| `/find <words>` | Search the notes index only (no AI), top 10 titles + paths |
+| `/tools <need>` | List tools/apps and links found in your notes |
+| `/colors <style>` | List palettes, fonts and design ideas (hex codes as written in your notes) |
 | `/models` | List working LLM models, tap to switch instantly |
 | `/organize preview` | Show which sparse category folders would be merged (keyword rules + manual taxonomy; sub-folders preserved) |
 | `/organize` | Propose merges → confirm via inline keyboard → applies with a git commit; sub-category folders move intact under the target |

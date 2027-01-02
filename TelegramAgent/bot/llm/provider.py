@@ -496,7 +496,7 @@ async def _maybe_refresh_catalog() -> None:
 
 
 async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
-               *, max_wait: float = 0.0) -> tuple:
+               *, max_wait: float = 0.0, timeout: float | None = None) -> tuple:
     """
     Run a completion over the fallback chain (see candidate_models()).
 
@@ -504,7 +504,8 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
       cooling-down, dead and size-blocked models are skipped on later calls.
     - max_tokens is shrunk per model to fit its known request limit, so a
       Groq free-tier model (≈6–12k tokens/min) still gets a turn.
-    - TRANSIENT errors get one immediate retry on the same model.
+    - TRANSIENT errors get one immediate retry on the same model (except
+      timeouts: a model that timed out is skipped, not retried).
     - max_wait > 0: if every candidate is cooling down, sleep until the first
       one recovers (bounded by max_wait) instead of failing — long jobs like
       /book use this to ride out per-minute rate limits.
@@ -537,14 +538,14 @@ async def chat(system_prompt: str, user_content: str, max_tokens: int = 8192,
                 try:
                     resp, usage_dict = await litellm_acompletion(
                         model=model, system=system_prompt, user=user_content,
-                        max_tokens=fitted,
+                        max_tokens=fitted, timeout=timeout,
                     )
                     if not resp:
                         raise _EmptyResponse("empty response")
                 except Exception as e:
                     err = ClassifiedError(ErrorKind.EMPTY, message="empty response") \
                         if isinstance(e, _EmptyResponse) else classify_error(e)
-                    if err.kind is ErrorKind.TRANSIENT and attempt == 1:
+                    if err.kind is ErrorKind.TRANSIENT and attempt == 1 and not err.timeout:
                         await asyncio.sleep(2)
                         continue  # one quick retry on the same model
                     HEALTH.record_failure(model, provider, err, input_tokens + fitted + headroom)
@@ -612,7 +613,7 @@ def _build_completion_kwargs(
     messages: List[Dict[str, Any]],
     max_tokens: int,
     temperature: float,
-    timeout: int,
+    timeout: float,
 ) -> Dict[str, Any]:
     """Build litellm.acompletion kwargs for both text and vision calls."""
     kwargs: Dict[str, Any] = {
@@ -631,17 +632,22 @@ def _build_completion_kwargs(
 
 
 async def litellm_acompletion(
-    model: str, system: str, user: str, max_tokens: int
+    model: str, system: str, user: str, max_tokens: int, timeout: float | None = None
 ):
     """Single litellm async completion. Imported lazily to speed startup."""
     import litellm
 
+    if timeout is None:
+        try:
+            timeout = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
+        except ValueError:
+            timeout = 60.0
     messages = [
         {"role": "system", "content": system},
         {"role": "user", "content": user},
     ]
     kwargs = _build_completion_kwargs(
-        model, messages, max_tokens=max_tokens, temperature=0.4, timeout=120
+        model, messages, max_tokens=max_tokens, temperature=0.4, timeout=timeout
     )
     response = await litellm.acompletion(**kwargs)
     content = (response.choices[0].message.content or "").strip()
