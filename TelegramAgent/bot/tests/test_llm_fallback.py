@@ -1013,6 +1013,9 @@ def test_interactive_wait():
             patch.object(bot, "parse_link", page), \
             patch.object(bot, "write_note_to_vault", lambda _n: None):
         run(bot._research_topic(upd, None, "topic", status))
+    import llm.health as health
+    check("interactive wait covers the default cool-down",
+          an.INTERACTIVE_MAX_WAIT > health.RATE_LIMIT_COOLDOWN + 1)
     check("/raw, video and /research wait out short rate limits",
           waits == dict.fromkeys(("raw", "video", "research"), an.INTERACTIVE_MAX_WAIT))
 
@@ -1048,8 +1051,8 @@ def test_model_menu():
 
     answers = []
 
-    async def answer(*a, **_k):
-        answers.append(a)
+    async def answer(*a, **k):
+        answers.append((a, k))
 
     async def edit(text, **_k):
         edits.append(text)
@@ -1061,20 +1064,23 @@ def test_model_menu():
     # A button of an older menu still selects the model on its label
     old_model = sorted(mm.selectable_models(catalog) - {prov.get_current_model()})[0]
     old_button = next(b for r in rows[2:] for b in r if old_model in b.text)
-    mm.build_keyboard({"groq": ["groq/aaa-new-model"]})
+    changed = {"groq": ["groq/aaa-new-model", old_model]}  # every position shifts
+    mm.build_keyboard(changed)
     query.data = old_button.callback_data
-    run(mm.model_choice_callback(SimpleNamespace(callback_query=query), ctx))
+    with patch.object(mm, "get_catalog", lambda: changed):
+        run(mm.model_choice_callback(SimpleNamespace(callback_query=query), ctx))
     check("old menu button selects its own model",
           prov.get_current_model() == old_model)
     answers.clear()
     query.data = "swm:3"  # index buttons sent before this change
     run(mm.model_choice_callback(SimpleNamespace(callback_query=query), ctx))
     check("unknown button: one 'expired' alert, choice unchanged",
-          len(answers) == 1 and "expired" in answers[0][0]
+          len(answers) == 1 and "expired" in answers[0][0][0]
+          and answers[0][1].get("show_alert") is True
           and prov.get_current_model() == old_model)
     picker = mm.selectable_models({**catalog, "openrouter": ["openrouter/x/y:free"]})
     check("picker hides models without credentials",
-          "openrouter/x/y:free" not in picker and old_model in picker)
+          "openrouter/x/y:free" not in picker and len(picker - {old_model}) >= 2)
 
     query.data = "mdl:reset"
     run(mm.model_tools_callback(SimpleNamespace(callback_query=query), ctx))

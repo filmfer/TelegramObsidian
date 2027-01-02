@@ -16,11 +16,11 @@ import os
 from llm.provider import chat
 
 # Interactive notes may wait this long for a per-minute rate limit to reset
-# (they already run under the 10-min deadline with a status message).
+# (longer than the default 60 s cool-down; they already run under the 10-min deadline with a status message).
 try:
-    INTERACTIVE_MAX_WAIT = float(os.getenv("LLM_INTERACTIVE_MAX_WAIT", "60"))
+    INTERACTIVE_MAX_WAIT = float(os.getenv("LLM_INTERACTIVE_MAX_WAIT", "75"))
 except ValueError:
-    INTERACTIVE_MAX_WAIT = 60.0
+    INTERACTIVE_MAX_WAIT = 75.0
 
 logger = logging.getLogger(__name__)
 

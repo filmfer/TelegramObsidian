@@ -156,7 +156,7 @@ def test_chat_id_and_rejected_log():
                     pass
     with patch.object(ac, "_MAX_REJECTED_LOGGED", 5):
         asyncio.run(strangers())
-    check("rejected-sender log stays bounded", 0 < len(ac._rejected_logged) <= 5)
+    check("rejected-sender log stays bounded", ac._rejected_logged == set(range(10, 15)))
     ac._rejected_logged.clear()
 
 
