@@ -17,6 +17,7 @@ from storage.emergency_export import (  # noqa: E402
     export_all,
     export_root,
     mirror_content,
+    mirror_move,
     mirror_note,
     save_fallback,
     scan_hazardous_notes,
@@ -160,6 +161,30 @@ def test_mirror_content_does_not_reread_vault():
     assert out == "Social Media/eio-note.md"
     assert (export_root() / out).read_text(encoding="utf-8") == "from memory"
     assert not (Path(_TMP) / "Social Media" / "eio-note.md").exists()
+
+
+def test_mirror_move_returns_bool():
+    with _FreshVault():
+        assert mirror_move("../escape.md", "AI/a.md") is False
+        assert mirror_move("AI/a.md", "AI/a.md") is True
+        # Nothing to move when the old export copy does not exist.
+        assert mirror_move("Old/missing.md", "New/missing.md") is True
+
+        # Old note exists, new copy is missing -> keep old and return False.
+        _write(export_root(), "Old/n.md", "v1")
+        assert mirror_move("Old/n.md", "New/n.md") is False
+        assert (export_root() / "Old" / "n.md").is_file()
+
+        # Once the new copy exists, old note is removed and True is returned.
+        _write(export_root(), "New/n.md", "v2")
+        assert mirror_move("Old/n.md", "New/n.md") is True
+        assert not (export_root() / "Old" / "n.md").exists()
+
+        # Folder move copies files, drops old folder, and returns True.
+        _write(export_root(), "Old/Sub/s.md", "sub")
+        assert mirror_move("Old/Sub", "New/Sub") is True
+        assert not (export_root() / "Old" / "Sub").exists()
+        assert (export_root() / "New" / "Sub" / "s.md").read_text(encoding="utf-8") == "sub"
 
 
 if __name__ == "__main__":

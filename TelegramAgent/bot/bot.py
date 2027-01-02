@@ -1,6 +1,5 @@
 """Telegram → Gemini → Obsidian Knowledge Agent."""
 import asyncio
-import filecmp
 import hashlib
 import json
 import logging
@@ -122,7 +121,9 @@ from storage.vault_writer import (
     warn_if_not_mountpoint,
     write_note_to_vault,
 )
-from storage.vault_organizer import apply_merge_report, build_merge_plan, make_keyword_suggester
+from storage.vault_organizer import (
+    apply_merge_report, build_merge_plan, finish_pending_moves, make_keyword_suggester,
+)
 from storage.dashboard import write_dashboard
 from storage.emergency_export import (
     export_all,
@@ -245,6 +246,8 @@ TELEGRAM_DOWNLOAD_LIMIT = 20 * 1024 * 1024  # 20 MB
 # /text + /voice pending queue (Task 4) — survives restarts via SQLite
 STAGING_DIR = Path(os.getenv("STAGING_DIR", "data/staging"))
 PENDING_QUEUE_TTL_HOURS = int(os.getenv("PENDING_QUEUE_TTL_HOURS", "24"))
+_QUEUE_BUSY: set[int] = set()  # pending_items ids currently being processed
+_QUEUE_LOCK = asyncio.Lock()
 # Disk-warning cooldown (Task: low-disk alerts)
 _last_disk_alert: float = 0.0
 DISK_ALERT_SECONDS = DEFAULT_ALERT_MINUTES * 60
@@ -366,6 +369,12 @@ def _write_probe() -> None:
     probe = Path(VAULT_PATH, f".status_probe_{time.time_ns()}")
     probe.write_text("ok", encoding="utf-8")
     probe.unlink()
+
+
+def _queue_count(chat_id: int, kind: str) -> int:
+    """Current number of non-expired queued items of `kind` for this chat."""
+    pending_expire(PENDING_QUEUE_TTL_HOURS)
+    return len(pending_list(chat_id, kind))
 
 
 def _queue_counts(chat_id: int) -> tuple:
@@ -666,46 +675,63 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def _queue_document_as_voice(update, context):
-    """Audio files sent as documents join the /voice queue (same as voice notes)."""
-    media = update.message.document
+async def _queue_incoming_audio(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    media,
+    label: str = "audio",
+) -> None:
+    """Download an incoming voice/audio file to staging and route or queue it."""
     if _too_large(media):
         logger.info(
-            "Rejected oversized audio document: %.1fMB",
+            "Rejected oversized %s: %.1fMB",
+            label,
             (media.file_size or 0) / (1024 * 1024),
         )
         await update.message.reply_text(_too_large_text(media))
-        return
-    caption = (update.message.caption or "").strip()
-    if "research" in caption.lower():
-        status = StatusMessage(await update.message.reply_text("🎙️ Transcribing audio…"))
-        await run_with_deadline(status, _voice_research_job(update, context, media, status))
         return
     chat_id = update.effective_chat.id
     staging = STAGING_DIR / str(chat_id)
     staging.mkdir(parents=True, exist_ok=True)
     try:
-        local_path = await _download_telegram_file(media, staging, what="audio document")
+        local_path = await _download_telegram_file(media, staging, what=label)
     except Exception as e:
-        logger.error("Could not download audio document: %s", e, exc_info=True)
+        logger.error("Could not download %s: %s", label, e, exc_info=True)
         await update.message.reply_text(_download_error_text("audio", e))
         return
-    # Caption /audio → transcribe & create the note immediately (like /image).
+
+    caption = (update.message.caption or "").strip()
+    content = _staging_content(str(local_path), getattr(media, "file_id", ""))
+    # 'research' check comes BEFORE '/audio' or '/voice' so captions like
+    # '/voice research' still trigger deep research while safely queued first.
+    if "research" in caption.lower():
+        item = {
+            "content": content,
+            "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        await _process_queue("voice", update, context, now=item, research=True)
+        return
+    # Caption /audio or /voice → transcribe & create the note immediately (like /image).
     if caption.lower().lstrip("/").startswith(("audio", "voice")):
         item = {
-            "content": _staging_content(str(local_path), getattr(media, "file_id", "")),
+            "content": content,
             "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
         await _process_queue("voice", update, context, now=item)
         return
-    n = await asyncio.to_thread(
-        pending_add, chat_id, "voice",
-        _staging_content(str(local_path), getattr(media, "file_id", "")),
-    )
+    await asyncio.to_thread(pending_add, chat_id, "voice", content)
+    n = await asyncio.to_thread(_queue_count, chat_id, "voice")
     await update.message.reply_text(
         f"🎙️ Audio queued ({n} in the queue).\n"
         "Keep sending more, or /voice to transcribe and create the note."
     )
+
+
+async def _queue_document_as_voice(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """Audio files sent as documents join the /voice queue (same as voice notes)."""
+    await _queue_incoming_audio(update, context, update.message.document, label="audio document")
 
 
 async def _document_image_job(update, context, document, status):
@@ -907,7 +933,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # --- Queue plain text for /text (Task 4): nothing is lost, user batches ---
-    n = await asyncio.to_thread(pending_add, update.effective_chat.id, "text", text)
+    await asyncio.to_thread(pending_add, update.effective_chat.id, "text", text)
+    n = await asyncio.to_thread(_queue_count, update.effective_chat.id, "text")
     await update.message.reply_text(
         f"📝 Text queued ({n} in the queue).\n"
         "Keep sending messages to accumulate, or /text to create the note now."
@@ -955,8 +982,14 @@ async def voice_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await _process_queue("voice", update, context)
 
 
-async def _process_queue(kind: str, update, context, now: Optional[dict] = None):
-    """Turn the queued texts/audios (or `now`, an audio captioned /voice) into one note.
+async def _process_queue(
+    kind: str,
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    now: Optional[dict] = None,
+    research: bool = False,
+) -> None:
+    """Turn the queued texts/audios (or `now`, an audio captioned /voice or research) into one note.
 
     Items leave the queue only once they are in a note or already saved; after
     any failure they stay (until they expire) so nothing the user sent is lost.
@@ -964,47 +997,69 @@ async def _process_queue(kind: str, update, context, now: Optional[dict] = None)
     message = _msg(update)
     chat_id = update.effective_chat.id
     if now is None:
-        await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
-        items = await asyncio.to_thread(pending_list, chat_id, kind)
-        if not items:
+        async with _QUEUE_LOCK:
+            await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
+            all_items = await asyncio.to_thread(pending_list, chat_id, kind)
+            items = [it for it in all_items if it["id"] not in _QUEUE_BUSY]
+            if items:
+                _QUEUE_BUSY.update(it["id"] for it in items)
+        if not all_items:
             what = "text messages. Send me plain text" if kind == "text" \
                 else "audio messages. Send me a voice note"
             await message.reply_text(f"📭 No queued {what} first, then /{kind}.")
+            return
+        if not items:
+            await message.reply_text("⏳ Your queued messages are already being processed.")
             return
         start = (f"📝 Creating your note from {len(items)} messages…" if kind == "text"
                  else f"🎙️ Transcribing {len(items)} audio(s)…")
     else:
         # Queued first, so a crash while it is processed can't lose the audio.
-        now["id"] = await asyncio.to_thread(pending_add, chat_id, kind, now["content"])
+        async with _QUEUE_LOCK:
+            now["id"] = await asyncio.to_thread(pending_add, chat_id, kind, now["content"])
+            _QUEUE_BUSY.add(now["id"])
         items, start = [now], "🎙️ Transcribing audio…"
-    status = StatusMessage(await message.reply_text(start))
-    logger.info("Queue[%s] chat=%s: processing %d item(s) (ids=%s)",
-                kind, chat_id, len(items), [it["id"] for it in items])
-    result = None
-    try:
-        if kind == "text":
-            combined = "\n\n---\n\n".join(
-                f"[{it['received_at']}]\n{it['content']}" for it in items)
-            job = _text_note_job(
-                update, context, combined, _detail_level(update, "detailed"), status)
-        else:
-            job = _voice_queue_job(update, context, items, status)
-        # Returns the TIMEOUT sentinel (never raises) when the deadline is hit.
-        result = await run_with_deadline(status, job)
-    except Exception as e:
-        logger.error("Queue[%s] chat=%s: failed — items kept", kind, chat_id, exc_info=True)
-        why = "" if getattr(e, "handled", False) else f": {redact(e)}"
-        await status.fail(f"Could not create the note{why}")
 
-    saved = result is True or result == "duplicate"
-    done = [it for it in items if saved and not it.get("failed")]
-    keep = [it for it in items if it not in done]
-    await asyncio.to_thread(pending_delete, [it["id"] for it in done])
-    logger.info("Queue[%s] chat=%s: removed %d, kept %d (outcome=%r)",
-                kind, chat_id, len(done), len(keep), "timeout" if result is TIMEOUT else result)
-    if keep:
-        await message.reply_text(
-            f"Your messages are still in the queue — try again with /{kind}")
+    claimed_ids = [it["id"] for it in items]
+    try:
+        status = StatusMessage(await message.reply_text(start))
+        logger.info("Queue[%s] chat=%s: processing %d item(s) (ids=%s)",
+                    kind, chat_id, len(items), claimed_ids)
+        result = None
+        try:
+            if kind == "text":
+                combined = "\n\n---\n\n".join(
+                    f"[{it['received_at']}]\n{it['content']}" for it in items)
+                job = _text_note_job(
+                    update, context, combined, _detail_level(update, "detailed"), status)
+            elif research:
+                job = _voice_research_job(update, context, items[0], status)
+            else:
+                job = _voice_queue_job(update, context, items, status)
+            # Returns the TIMEOUT sentinel (never raises) when the deadline is hit.
+            result = await run_with_deadline(status, job)
+        except Exception as e:
+            logger.error("Queue[%s] chat=%s: failed — items kept", kind, chat_id, exc_info=True)
+            why = "" if getattr(e, "handled", False) else f": {redact(e)}"
+            await status.fail(f"Could not create the note{why}")
+
+        saved = result is True or result == "duplicate"
+        done = [it for it in items if saved and not it.get("failed")]
+        keep = [it for it in items if it not in done]
+        await asyncio.to_thread(pending_delete, [it["id"] for it in done])
+        logger.info("Queue[%s] chat=%s: removed %d, kept %d (outcome=%r)",
+                    kind, chat_id, len(done), len(keep), "timeout" if result is TIMEOUT else result)
+        if keep:
+            if research:
+                await message.reply_text(
+                    "Your audio is still in the queue: /voice makes a plain note from it, "
+                    "or send it again with 'research' to retry."
+                )
+            else:
+                await message.reply_text(
+                    f"Your messages are still in the queue — try again with /{kind}")
+    finally:
+        _QUEUE_BUSY.difference_update(claimed_ids)
 
 
 async def _voice_queue_job(update, context, items, status):
@@ -1106,7 +1161,7 @@ async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _msg(update).reply_text(text, reply_markup=markup)
 
 
-async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """que:text|voice — make the note; que:clear → que:yes:<last id> or que:no."""
     query = update.callback_query
     await query.answer()
@@ -1115,28 +1170,50 @@ async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_reply_markup(None)  # no double taps
         await _process_queue(action, update, context)
         return
-    texts, voices = await _queued(update.effective_chat.id)
-    if action == "clear" and (texts or voices):
-        last = max(it["id"] for it in texts + voices)  # later arrivals survive
+    chat_id = update.effective_chat.id
+    if action == "clear":
+        texts, voices = await _queued(chat_id)
+        if not (texts or voices):
+            text, markup = _queue_view(texts, voices)
+            await query.edit_message_text(text, reply_markup=markup)
+            return
+        free_texts = [it for it in texts if it["id"] not in _QUEUE_BUSY]
+        free_voices = [it for it in voices if it["id"] not in _QUEUE_BUSY]
+        if not (free_texts or free_voices):
+            await query.edit_message_text("⏳ Those queued messages are already being processed.")
+            return
+        last = max(it["id"] for it in free_texts + free_voices)  # later arrivals survive
         await query.edit_message_text(
-            f"Delete {len(texts)} text message(s) and {len(voices)} audio(s) from the queue?",
+            f"Delete {len(free_texts)} text message(s) and {len(free_voices)} audio(s) from the queue?",
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("Yes, delete", callback_data=f"que:yes:{last}"),
                 InlineKeyboardButton("Keep them", callback_data="que:no"),
             ]]),
         )
     elif action == "yes" and arg.isdigit():
-        gone = [it for it in texts + voices if it["id"] <= int(arg)]
-        await asyncio.to_thread(pending_delete, [it["id"] for it in gone])
+        cutoff = int(arg)
+        async with _QUEUE_LOCK:
+            texts, voices = await _queued(chat_id)
+            candidates = [it for it in texts + voices if it["id"] <= cutoff]
+            gone = [it for it in candidates if it["id"] not in _QUEUE_BUSY]
+            kept = len(candidates) - len(gone)
+            await asyncio.to_thread(pending_delete, [it["id"] for it in gone])
         for it in gone:
             if it["item_type"] == "voice":
                 path, _ = _staging_entry(it["content"])
-                try:
-                    Path(path).unlink(missing_ok=True)
-                except OSError as e:
-                    logger.warning("Could not delete staging file: %s", e)
-        await query.edit_message_text(f"🗑️ Removed {len(gone)} item(s) from the queue.")
+                if path:
+                    try:
+                        Path(path).unlink(missing_ok=True)
+                    except OSError as e:
+                        logger.warning("Could not delete staging file: %s", e)
+        msg = f"🗑️ Removed {len(gone)} item(s) from the queue."
+        if kept:
+            verb = "is" if kept == 1 else "are"
+            were = "was" if kept == 1 else "were"
+            msg += f" {kept} {verb} being processed and {were} kept."
+        await query.edit_message_text(msg)
     else:
+        texts, voices = await _queued(chat_id)
         text, markup = _queue_view(texts, voices)
         await query.edit_message_text(text, reply_markup=markup)
 
@@ -1147,6 +1224,10 @@ async def organize_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Merge sparse category folders. '/organize preview' only shows the plan."""
     preview = bool(context.args) and context.args[0].lower() == "preview"
     status = StatusMessage(await update.message.reply_text("🧹 Analyzing vault categories…"))
+    if not preview and not _organize_lock.locked():
+        # Here too: an interrupted last move leaves nothing to merge, so no run would retry it.
+        async with _organize_lock:
+            await asyncio.to_thread(finish_pending_moves, VAULT_PATH)
     try:
         plan = await asyncio.to_thread(
             build_merge_plan, VAULT_PATH, make_keyword_suggester()
@@ -1325,8 +1406,8 @@ async def _text_note_job(update, context, text, detail, status):
 
 # ---- Voice notes (#4) ----
 
-async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Voice/audio is queued for /voice; captions with 'research' run instantly."""
+async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Voice/audio is queued for /voice; captions with 'research' or /voice run after queueing."""
     logger.info("Received VOICE/AUDIO update")
     user_id = update.effective_user.id if update.effective_user else 0
     if await _rate_limited_reply(update, user_id):
@@ -1336,66 +1417,42 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not media:
         await update.message.reply_text("❌ No audio received.")
         return
-    if _too_large(media):
-        logger.info(
-            "Rejected oversized audio: %.1fMB",
-            (media.file_size or 0) / (1024 * 1024),
-        )
-        await update.message.reply_text(_too_large_text(media))
-        return
-    caption = (update.message.caption or "").strip()
+    await _queue_incoming_audio(update, context, media, label="audio")
 
-    # Instant research flow kept for backward compatibility
-    if "research" in caption.lower():
-        status = StatusMessage(await update.message.reply_text("🎙️ Transcribing audio…"))
-        await run_with_deadline(status, _voice_research_job(update, context, media, status))
-        return
 
-    # --- Queue for /voice (Task 4): nothing is lost, user batches ---
-    chat_id = update.effective_chat.id
-    staging = STAGING_DIR / str(chat_id)
-    staging.mkdir(parents=True, exist_ok=True)
+async def _voice_research_job(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    item: dict,
+    status: StatusMessage,
+):
+    """Transcribe a queued audio item and run deep research on the transcript."""
+    path, file_id = _staging_entry(item.get("content", ""))
+    if not path or not Path(path).is_file():
+        re_path = await _redownload_staging(update, context, file_id, 1)
+        if re_path:
+            path = re_path
+        else:
+            await status.fail("Audio staging file is missing and could not be re-downloaded.")
+            return False
     try:
-        local_path = await _download_telegram_file(media, staging, what="audio")
-    except Exception as e:
-        logger.error("Could not download queued audio: %s", e, exc_info=True)
-        await update.message.reply_text(_download_error_text("audio", e))
-        return
-
-    # Caption /audio or /voice → transcribe & create the note immediately
-    # (unified with /image-style captions; voice note and audio file alike).
-    if caption.lower().lstrip("/").startswith(("audio", "voice")):
-        item = {
-            "content": _staging_content(str(local_path), getattr(media, "file_id", "")),
-            "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
-        await _process_queue("voice", update, context, now=item)
-        return
-
-    n = await asyncio.to_thread(
-        pending_add, chat_id, "voice",
-        _staging_content(str(local_path), getattr(media, "file_id", "")),
-    )
-    await update.message.reply_text(
-        f"🎙️ Audio queued ({n} in the queue).\n"
-        "Keep sending more, or /voice to transcribe and create the note."
-    )
-
-
-async def _voice_research_job(update, context, media, status):
-    """Download → transcribe → deep research (kept for 'research' captions)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        file_obj = await media.get_file()
-        local_path = await _download_into(media, file_obj, tmp)
-        try:
-            transcript = await transcribe_audio(local_path)
-        except TranscriptionError as e:
-            await status.fail(f"Transcription failed: {redact(e)}")
-            return
+        transcript = await transcribe_audio(path)
+    except TranscriptionError as e:
+        await status.fail(f"Transcription failed: {redact(e)}")
+        return False
+    if not transcript or not transcript.strip():
+        await status.fail("Could not transcribe any speech from this audio.")
+        return False
 
     preview = transcript[:300] + ("…" if len(transcript) > 300 else "")
     await status.update(f"🎙️ Transcribed:\n\n{preview}\n\n🔎 Researching…")
-    await _research_topic(update, context, transcript[:500], status)
+    result = await _research_topic(update, context, transcript[:500], status)
+    if result is True or result == "duplicate":
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError as e:
+            logger.warning("Could not delete staging file: %s", e)
+    return result
 
 
 # ---- Deep research (#2) ----
@@ -1422,16 +1479,22 @@ async def research_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status.fail(f"Research failed: {redact(e)}")
 
 
-async def _research_topic(update, context, topic, status):
+async def _research_topic(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    topic: str,
+    status: StatusMessage,
+):
     """Search web → scrape top sources → LLM synthesis → cited note.
-    `status` is a notifications.StatusMessage."""
+    `status` is a notifications.StatusMessage.
+    Returns True when saved, 'duplicate' when already saved, False on failure."""
     fingerprint = compute_text_fingerprint(topic)
     if await _reject_duplicate(update, fingerprint, _wants_force(topic)):
-        return
+        return "duplicate"
     results = await asyncio.to_thread(search_web, topic, 5)
     if not results:
         await status.fail("No search results found for this topic.")
-        return
+        return False
 
     sources_payload = []
     for r in results[:4]:
@@ -1454,16 +1517,16 @@ async def _research_topic(update, context, topic, status):
     except ProviderRateLimitError as e:
         logger.error(f"Rate Limit or Quota Exceeded during research: {e}")
         await status.fail(await _quota_error_text(e))
-        return
+        return False
     except AllProvidersFailedError as e:
         logger.error(f"All providers failed during research: {[a.get('error') for a in e.attempts]}")
         await status.fail("All AI providers failed — run /models to check.")
-        return
+        return False
 
     note_dict = _parse_response(note_text)
     if not note_dict:
         await status.fail("Research synthesis failed.")
-        return
+        return False
 
     tags = note_dict.get("tags", [])
     if "research" not in tags:
@@ -1476,11 +1539,12 @@ async def _research_topic(update, context, topic, status):
     note_path = write_note_to_vault(note_dict)
     if not note_path:
         await status.fail("Could not write to Obsidian vault.")
-        return
+        return False
     await arecord_processed(fingerprint, "research", f"research::{topic}", note_path)
     await status.update(
         f"🔎 Research saved!\n📂 {note_path}\n📝 {note_dict.get('title')}"
     )
+    return True
 
 
 # ---- Ask your notes (local index, never the vault mount) ----
@@ -1835,17 +1899,51 @@ async def _video_job(update, context, video, status):
 
 # ---- Helpers ----
 
-def _save_attachment(local_path: str):
-    """Copy original document into the vault's Attachments folder."""
+def _same_content(a: Path, b: Path) -> bool:
+    """Compare two files byte-for-byte without relying on stat/filecmp caches."""
+    if a.stat().st_size != b.stat().st_size:
+        return False
+    with open(a, "rb") as fa, open(b, "rb") as fb:
+        while True:
+            ca = fa.read(65536)
+            cb = fb.read(65536)
+            if ca != cb:
+                return False
+            if not ca:
+                return True
+
+
+def _save_attachment(local_path: str) -> Optional[str]:
+    """Copy original document into the vault's Attachments folder without overwriting."""
+    dest: Optional[Path] = None
+    created = False
     try:
         src = Path(local_path)
         dest = ATTACHMENTS_DIR / src.name
-        if dest.exists() and not filecmp.cmp(src, dest, shallow=False):
-            dest = dest.with_name(f"{src.stem}-{time.time_ns()}{src.suffix}")  # keep both files
-        shutil.copy2(src, dest)
+        while True:
+            try:
+                with open(dest, "xb") as dst_f:
+                    created = True
+                    with open(src, "rb") as src_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                break
+            except FileExistsError:
+                if _same_content(src, dest):
+                    return str(dest.relative_to(VAULT_PATH))
+                dest = dest.with_name(f"{src.stem}-{time.time_ns()}{src.suffix}")
+        try:
+            st = src.stat()
+            os.utime(dest, ns=(st.st_atime_ns, st.st_mtime_ns))
+        except OSError as e:
+            logger.debug("Could not copy attachment metadata for %s: %s", dest.name, e)
         return str(dest.relative_to(VAULT_PATH))
     except Exception as e:
-        logger.error(f"Could not store attachment: {e}")
+        if created and dest is not None:
+            try:
+                dest.unlink(missing_ok=True)
+            except OSError:
+                pass
+        logger.error("Could not store attachment: %s", e)
         return None
 
 

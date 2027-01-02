@@ -571,6 +571,300 @@ def test_organize_callback():
           any("could not be saved" in e for e in edits) and not any("saved on the server" in e for e in edits))
 
 
+# ---- PR #17 review, second part ----
+
+def test_attachment_exclusive_create_race():
+    import builtins
+    real_open = builtins.open
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d, "race.txt")
+        src.write_bytes(b"mine")
+        bot.ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+        target = bot.ATTACHMENTS_DIR / "race.txt"
+        target.unlink(missing_ok=True)
+        injected = False
+
+        def racing_open(file, mode="r", *a, **kw):
+            nonlocal injected
+            if not injected and mode == "xb" and Path(file) == target:
+                injected = True
+                target.write_bytes(b"from-another-writer")
+            return real_open(file, mode, *a, **kw)
+
+        with patch.object(builtins, "open", racing_open):
+            rel = bot._save_attachment(str(src))
+
+    root = Path(bot.VAULT_PATH)
+    check("exclusive create does not overwrite a racing file",
+          rel is not None and Path(rel).name.startswith("race-") and Path(rel).suffix == ".txt"
+          and target.read_bytes() == b"from-another-writer"
+          and (root / rel).read_bytes() == b"mine")
+
+
+def test_attachment_same_size_and_mtime_diff_content():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d, "stat_twin.bin")
+        bot.ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+        (bot.ATTACHMENTS_DIR / "stat_twin.bin").unlink(missing_ok=True)
+        src.write_bytes(b"AAAA")
+        first = bot._save_attachment(str(src))
+        st = (Path(bot.VAULT_PATH) / first).stat()
+        src.write_bytes(b"BBBB")
+        os.utime(src, ns=(st.st_atime_ns, st.st_mtime_ns))
+        second = bot._save_attachment(str(src))
+    root = Path(bot.VAULT_PATH)
+    check("equal size and mtime but different content keeps both files",
+          first != second and (root / first).read_bytes() == b"AAAA"
+          and (root / second).read_bytes() == b"BBBB")
+
+
+def test_attachment_failed_copy_leaves_no_partial_file():
+    with tempfile.TemporaryDirectory() as d:
+        src = Path(d, "partial_fail.bin")
+        src.write_bytes(b"full payload")
+        bot.ATTACHMENTS_DIR.mkdir(parents=True, exist_ok=True)
+        dest = bot.ATTACHMENTS_DIR / "partial_fail.bin"
+        dest.unlink(missing_ok=True)
+
+        def fail_copy(fsrc, fdst, *a, **kw):
+            fdst.write(b"part")
+            raise OSError("simulated I/O failure")
+
+        with patch.object(bot.shutil, "copyfileobj", fail_copy):
+            res = bot._save_attachment(str(src))
+    check("failed copy returns None and removes partial destination",
+          res is None and not dest.exists())
+
+
+def test_voice_skips_captioned_audio_in_progress():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    path = audio("in_flight.oga")
+    calls = []
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_transcribe(p):
+            calls.append(p)
+            started.set()
+            await release.wait()
+            return "transcribed once"
+
+        item = {"content": bot._staging_content(str(path)), "received_at": "t"}
+        u1, _, _ = fake_update()
+        u2, replies2, _ = fake_update("/voice")
+
+        async def run_voice_after_start():
+            await started.wait()
+            await bot.voice_note_command(u2, ctx())
+            release.set()
+
+        with patch.object(bot, "transcribe_audio", slow_transcribe), \
+                patch.object(bot, "analyze_content", AsyncMock(return_value={"title": "Once", "content": "body"})):
+            await asyncio.gather(
+                bot._process_queue("voice", u1, ctx(), now=item),
+                run_voice_after_start(),
+            )
+        return replies2
+
+    replies2 = run(scenario())
+    check("/voice skips audio being processed by captioned handler",
+          len(calls) == 1
+          and any("already being processed" in r for r in replies2)
+          and ds.pending_list(CHAT, "voice") == []
+          and not bot._QUEUE_BUSY)
+
+
+def test_queue_clear_keeps_processing_item():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    idle_path = audio("idle_clear.oga")
+    busy_path = audio("busy_clear.oga")
+    ds.pending_add(CHAT, "voice", bot._staging_content(str(idle_path)))
+
+    async def scenario():
+        started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def slow_transcribe(p):
+            started.set()
+            await release.wait()
+            return "busy audio"
+
+        busy_item = {"content": bot._staging_content(str(busy_path)), "received_at": "t"}
+        u_proc, _, _ = fake_update()
+        clear_replies, yes_replies = [], []
+        kept_during = {}
+
+        async def clear_while_busy():
+            await started.wait()
+            all_ids = [it["id"] for it in ds.pending_list(CHAT, "voice")]
+            cutoff = max(all_ids)
+            u_clr, r_clr, _ = button("que:clear")
+            await bot.queue_callback(u_clr, ctx())
+            clear_replies.extend(r_clr)
+            u_yes, r_yes, _ = button(f"que:yes:{cutoff}")
+            await bot.queue_callback(u_yes, ctx())
+            yes_replies.extend(r_yes)
+            kept_during["rows"] = ds.pending_list(CHAT, "voice")
+            kept_during["busy_exists"] = busy_path.exists()
+            kept_during["idle_exists"] = idle_path.exists()
+            # Now only the busy item remains; que:clear must not ask to delete it.
+            u_clr2, r_clr2, m_clr2 = button("que:clear")
+            await bot.queue_callback(u_clr2, ctx())
+            kept_during["all_busy_reply"] = r_clr2[0]
+            kept_during["all_busy_markup"] = m_clr2[0]
+            release.set()
+
+        with patch.object(bot, "transcribe_audio", slow_transcribe), \
+                patch.object(bot, "analyze_content", AsyncMock(return_value={"title": "Busy", "content": "body"})):
+            await asyncio.gather(
+                bot._process_queue("voice", u_proc, ctx(), now=busy_item),
+                clear_while_busy(),
+            )
+        return clear_replies, yes_replies, kept_during
+
+    clear_replies, yes_replies, kept_during = run(scenario())
+    check("clear confirmation counts only non-busy items",
+          "Delete 0 text message(s) and 1 audio(s)" in clear_replies[0])
+    check("que:yes keeps processing item and its staging file and says so",
+          len(kept_during["rows"]) == 1
+          and kept_during["busy_exists"]
+          and not kept_during["idle_exists"]
+          and "Removed 1 item(s)" in yes_replies[0]
+          and "1 is being processed and was kept" in yes_replies[0])
+    check("clear with only busy items does not ask to confirm",
+          "already being processed" in kept_during["all_busy_reply"]
+          and kept_during["all_busy_markup"] is None
+          and not bot._QUEUE_BUSY)
+
+
+def test_queue_unmarks_ids_after_failure_for_retry():
+    ds.pending_clear(CHAT)
+    bot._QUEUE_BUSY.clear()
+    path = audio("retry_me.oga")
+    ds.pending_add(CHAT, "voice", bot._staging_content(str(path)))
+    attempts = []
+
+    async def flaky_transcribe(p):
+        attempts.append(p)
+        if len(attempts) == 1:
+            raise bot.TranscriptionError("temporary error")
+        return "recovered transcript"
+
+    with patch.object(bot, "transcribe_audio", flaky_transcribe), \
+            patch.object(bot, "analyze_content", AsyncMock(return_value={"title": "Retried", "content": "body"})):
+        run(bot.voice_note_command(fake_update("/voice")[0], ctx()))
+        still_queued = len(ds.pending_list(CHAT, "voice")) == 1 and not bot._QUEUE_BUSY
+        run(bot.voice_note_command(fake_update("/voice")[0], ctx()))
+    check("failed transcription unmarks id so second /voice retries and succeeds",
+          still_queued and len(attempts) == 2 and ds.pending_list(CHAT, "voice") == []
+          and not path.exists() and not bot._QUEUE_BUSY)
+
+
+def test_research_audio_queued_and_cleaned_only_on_success():
+    def run_research_case(name, transcribe_fn, research_fn):
+        ds.pending_clear(CHAT)
+        bot._QUEUE_BUSY.clear()
+        staged: list[Path] = []
+
+        async def fake_download(media, folder, **kw):
+            p = Path(folder, f"{name}.oga")
+            p.write_bytes(b"ogg-research")
+            staged.append(p)
+            return p
+
+        voice_obj = SimpleNamespace(file_size=100, file_id=f"fid-{name}")
+        update, replies, _ = fake_update(caption="research", voice=voice_obj, audio=None)
+        with patch.object(bot, "_rate_limited_reply", AsyncMock(return_value=False)), \
+                patch.object(bot, "_download_telegram_file", fake_download), \
+                patch.object(bot, "transcribe_audio", transcribe_fn), \
+                patch.object(bot, "_research_topic", research_fn):
+            run(bot.handle_voice(update, ctx()))
+        return staged[0], ds.pending_list(CHAT, "voice"), replies
+
+    during: list[dict] = []
+
+    async def ok_transcribe(p):
+        during.extend(ds.pending_list(CHAT, "voice"))
+        return "quantum computing"
+
+    p_ok, left_ok, _ = run_research_case(
+        "ok", ok_transcribe, AsyncMock(return_value=True))
+    check("research audio is queued during job and removed with file on success",
+          len(during) == 1 and left_ok == [] and not p_ok.exists() and not bot._QUEUE_BUSY)
+
+    p_tr, left_tr, rep_tr = run_research_case(
+        "tr_fail", AsyncMock(side_effect=bot.TranscriptionError("bad")), AsyncMock(return_value=True))
+    check("research audio kept on failed transcription",
+          len(left_tr) == 1 and p_tr.exists()
+          and any("still in the queue" in r for r in rep_tr) and not bot._QUEUE_BUSY)
+
+    p_res, left_res, rep_res = run_research_case(
+        "res_fail", AsyncMock(return_value="topic"), AsyncMock(return_value=False))
+    check("research audio kept when _research_topic returns False",
+          len(left_res) == 1 and p_res.exists()
+          and any("still in the queue" in r for r in rep_res) and not bot._QUEUE_BUSY)
+
+    p_exc, left_exc, rep_exc = run_research_case(
+        "exc_fail", AsyncMock(return_value="topic"), AsyncMock(side_effect=RuntimeError("crash")))
+    check("research audio kept when _research_topic raises",
+          len(left_exc) == 1 and p_exc.exists()
+          and any("still in the queue" in r for r in rep_exc) and not bot._QUEUE_BUSY)
+
+
+def test_organize_finishes_pending_moves():
+    calls = []
+    with patch.object(bot, "finish_pending_moves", calls.append), \
+            patch.object(bot, "build_merge_plan", lambda *a: []):
+        run(bot.organize_command(fake_update("/organize")[0], ctx("preview")))
+        in_preview = len(calls)
+        run(bot.organize_command(fake_update("/organize")[0], ctx()))
+    check("/organize retries unfinished moves even with nothing to merge, a preview does not",
+          in_preview == 0 and calls == [bot.VAULT_PATH])
+
+
+def test_queued_count_reply_uses_real_count():
+    ds.pending_clear(CHAT)
+    # Bump SQLite AUTOINCREMENT well past 2 so row id != queue length.
+    for i in range(10):
+        rid = ds.pending_add(CHAT, "voice", f"dummy-{i}")
+        ds.pending_delete([rid])
+
+    counter = {"n": 0}
+
+    async def fake_download(media, folder, **kw):
+        counter["n"] += 1
+        p = Path(folder, f"cnt_{counter['n']}.oga")
+        p.write_bytes(b"ogg")
+        return p
+
+    voice_replies = []
+    with patch.object(bot, "_rate_limited_reply", AsyncMock(return_value=False)), \
+            patch.object(bot, "_download_telegram_file", fake_download):
+        for i in range(2):
+            u, r, _ = fake_update(
+                caption="",
+                voice=SimpleNamespace(file_size=50, file_id=f"f{i}"),
+                audio=None,
+            )
+            run(bot.handle_voice(u, ctx()))
+            voice_replies.append(r[-1])
+
+    text_replies = []
+    for i in range(2):
+        u, r, _ = fake_update(f"plain note {i}")
+        run(bot.handle_text(u, ctx()))
+        text_replies.append(r[-1])
+
+    check("audio queue reply shows real count, not row id",
+          "(1 in the queue)" in voice_replies[0] and "(2 in the queue)" in voice_replies[1])
+    check("text queue reply shows real count, not row id",
+          "(1 in the queue)" in text_replies[0] and "(2 in the queue)" in text_replies[1])
+
+
 if __name__ == "__main__":
     bot.init_db()
     for name, fn in list(globals().items()):
