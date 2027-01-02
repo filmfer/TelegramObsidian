@@ -193,8 +193,8 @@ def test_free_pool():
           provs4 == {"groq", "zai", "gemini", "openrouter"})
 
     gem_in_pool = [m for m in pool if m.startswith("gemini/")]
-    check("gemini order follows registry (hydrogen first)",
-          gem_in_pool[:3] == ["gemini/gemini-4-hydrogen", "gemini/gemini-helium", "gemini/gemini-3.8-flash"])
+    check("gemini order follows registry (flash-lite first)",
+          gem_in_pool[:3] == ["gemini/gemini-3.5-flash-lite", "gemini/gemini-3.8-flash", "gemini/gemini-4-hydrogen"])
     check("70b ranked before 8b", pool.index("groq/llama-3.3-70b-versatile") < pool.index("groq/llama-3.1-8b-instant"))
     with patch.dict(os.environ, {"LLM_FREE_MODELS": "gemini/gemini-4-hydrogen"}):
         check("LLM_FREE_MODELS pinned first", free_pool(catalog, info)[0] == "gemini/gemini-4-hydrogen")
