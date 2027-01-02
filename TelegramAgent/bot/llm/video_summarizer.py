@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from llm.analyzer import VIDEO_PROMPT, _parse_response
+from llm.analyzer import INTERACTIVE_MAX_WAIT, VIDEO_PROMPT, _parse_response
 from llm.book_summarizer import MAX_SPLIT_DEPTH, MIN_SPLIT_CHARS, halve
 from llm.provider import chat
 from parsers.audio_parser import video_part_minutes
@@ -151,7 +151,8 @@ async def summarize_video(meta: Dict[str, Any], parts: List[Part], categories: s
     if total == 1:
         try:
             reply, _ = await chat(VIDEO_PROMPT.format(categories=categories),
-                                  f"{header}\n\nTranscript:\n{parts[0].text}", max_tokens=6000)
+                                  f"{header}\n\nTranscript:\n{parts[0].text}", max_tokens=6000,
+                                  max_wait=INTERACTIVE_MAX_WAIT)
         except Exception as e:
             if not getattr(e, "too_large", False):
                 raise

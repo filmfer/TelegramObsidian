@@ -47,6 +47,14 @@ def parse_allowed_ids(raw_allowed: Optional[str], raw_chat_id: Optional[str]) ->
     return frozenset(ids)
 
 
+def parse_chat_id(raw: Optional[str]) -> Optional[int]:
+    """TELEGRAM_CHAT_ID as int (group ids are negative), None if unset or invalid."""
+    try:
+        return int((raw or "").strip())
+    except ValueError:
+        return None
+
+
 def allow_any_user() -> bool:
     return os.getenv("ALLOW_ANY_USER", "").strip().lower() in _TRUTHY
 
@@ -80,6 +88,7 @@ def is_authorized(update: object, allowed: FrozenSet[int]) -> bool:
 
 
 _rejected_logged: Set[int] = set()
+_MAX_REJECTED_LOGGED = 1000  # start over when full, so strangers cannot grow memory
 
 
 def make_guard(allowed: FrozenSet[int]):
@@ -91,6 +100,8 @@ def make_guard(allowed: FrozenSet[int]):
         sender = getattr(getattr(update, "effective_user", None), "id", None)
         key = sender if isinstance(sender, int) else 0
         if key not in _rejected_logged:  # log each stranger once, avoid log flooding
+            if len(_rejected_logged) >= _MAX_REJECTED_LOGGED:
+                _rejected_logged.clear()
             _rejected_logged.add(key)
             logger.warning("Rejected update from unauthorized sender id=%s", sender)
         raise ApplicationHandlerStop

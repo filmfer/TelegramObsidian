@@ -238,6 +238,7 @@ async def _extract_metadata(content: str) -> Optional[Dict[str, Any]]:
             METADATA_ONLY_PROMPT.replace("__CATS__", CATEGORIES),
             content[:6000],
             max_tokens=200,
+            max_wait=INTERACTIVE_MAX_WAIT,
         )
         return _parse_response(raw)
     except Exception as e:

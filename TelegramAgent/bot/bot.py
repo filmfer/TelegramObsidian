@@ -23,7 +23,7 @@ from telegram.ext import (
     filters,
 )
 
-from access_control import load_allowed_ids, make_guard, require_allowlist
+from access_control import load_allowed_ids, make_guard, parse_chat_id, require_allowlist
 from commands_registry import COMMANDS, command_help, help_text
 
 from parsers.document_parser import parse_document
@@ -68,6 +68,7 @@ from parsers.video_parser import (
 from llm.analyzer import (
     BOOK_SYNTHESIS_PROMPT,
     CHAPTER_PROMPT,
+    INTERACTIVE_MAX_WAIT,
     RESEARCH_PROMPT,
     CATEGORIES,
     _parse_response,
@@ -186,8 +187,7 @@ VAULT_PATH = get_vault_root()
 # Owner chat for proactive alerts + /status and /export guard. Normalized to int: Telegram
 # chat ids are ints, and `int != str` would silently block those commands
 # even when TELEGRAM_CHAT_ID is correctly configured in .env.
-_chat_id_raw = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
-TELEGRAM_CHAT_ID = int(_chat_id_raw) if _chat_id_raw.isdigit() else None
+TELEGRAM_CHAT_ID = parse_chat_id(os.getenv("TELEGRAM_CHAT_ID"))
 if TELEGRAM_CHAT_ID is None:
     logger.warning("TELEGRAM_CHAT_ID not set — proactive disk alerts are disabled.")
 # Sender allowlist (TELEGRAM_ALLOWED_USERS + TELEGRAM_CHAT_ID). Enforced for
@@ -1431,7 +1431,8 @@ async def _research_topic(update, context, topic, status):
 
     await status.update("🧠 Synthesizing research…")
     try:
-        note_text, _ = await chat(prompt, payload, max_tokens=6000)
+        note_text, _ = await chat(prompt, payload, max_tokens=6000,
+                                  max_wait=INTERACTIVE_MAX_WAIT)
     except ProviderRateLimitError as e:
         logger.error(f"Rate Limit or Quota Exceeded during research: {e}")
         await status.fail(await _quota_error_text(e))
@@ -2462,7 +2463,7 @@ def main():
     app.add_handler(CallbackQueryHandler(organize_callback, pattern=r"^org:(yes|no)$"))
     app.add_handler(CallbackQueryHandler(detail_callback, pattern=r"^det:"))
     app.add_handler(CallbackQueryHandler(queue_callback, pattern=r"^que:"))
-    app.add_handler(CallbackQueryHandler(model_choice_callback, pattern=r"^swm:(\d+|auto)$"))
+    app.add_handler(CallbackQueryHandler(model_choice_callback, pattern=r"^swm:(auto|[0-9a-f]+)$"))
     app.add_handler(CallbackQueryHandler(model_tools_callback, pattern=r"^mdl:(test|reset)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))

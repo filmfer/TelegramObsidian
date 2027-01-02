@@ -12,8 +12,9 @@ Plain text only (no Markdown parse mode): model ids contain '_' and '*'.
 """
 from __future__ import annotations
 
+import hashlib
 import logging
-from typing import Dict, List, Tuple
+from typing import Dict, List, Set, Tuple
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
@@ -99,18 +100,27 @@ def overview_text(catalog: Dict[str, List[str]]) -> str:
     return "\n".join(lines)
 
 
-def build_keyboard(context: ContextTypes.DEFAULT_TYPE,
-                   catalog: Dict[str, List[str]]) -> Tuple[InlineKeyboardMarkup, int]:
+def model_token(model: str) -> str:
+    """Short stable id of a model: callback data is limited to 64 bytes."""
+    return hashlib.sha256(model.encode("utf-8")).hexdigest()[:16]
+
+
+def selectable_models(catalog: Dict[str, List[str]]) -> Set[str]:
+    """Models that can answer: their provider has credentials (plus the current choice)."""
+    models = {m for lst in catalog.values() for m in lst} | set(candidate_models())
+    ready = {m for m in models if _provider_ready(_provider_from_model(m))}
+    current = get_current_model()
+    return (ready or models) | ({current} if current != AUTO_MODEL else set())
+
+
+def build_keyboard(catalog: Dict[str, List[str]]) -> Tuple[InlineKeyboardMarkup, int]:
     """Tools row + one button per model (current first, then free, then capability)."""
     current = get_current_model()
     info = get_models_info()
-    models = {m for lst in catalog.values() for m in lst}
-    models.update(m for m in candidate_models() if _provider_ready(_provider_from_model(m)))
     flat = sorted(
-        models,
+        selectable_models(catalog),
         key=lambda m: (m != current, m in HEALTH.dead, not is_free(m), -quality(m), m),
     )[:MAX_MODEL_BUTTONS]
-    context.bot_data["model_choices"] = flat
 
     auto_label = ("✅ " if current == AUTO_MODEL else "") + "🆓 Auto (free models first)"
     rows = [
@@ -118,10 +128,10 @@ def build_keyboard(context: ContextTypes.DEFAULT_TYPE,
         [InlineKeyboardButton("🧪 Test chain", callback_data="mdl:test"),
          InlineKeyboardButton("♻️ Reset health", callback_data="mdl:reset")],
     ]
-    for i, m in enumerate(flat):
+    for m in flat:
         mark = "✅ " if m == current else ("💀 " if m in HEALTH.dead else ("🆓 " if is_free(m) else ""))
         rows.append([InlineKeyboardButton(f"{mark}{m}{_ctx_label(m, info)}"[:60],
-                                          callback_data=f"swm:{i}")])
+                                          callback_data=f"swm:{model_token(m)}")])
     return InlineKeyboardMarkup(rows), len(flat)
 
 
@@ -133,7 +143,7 @@ async def models_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception as e:  # discovery is best-effort; fall back to the cached catalog
         logger.warning("Model discovery failed: %s", e)
         catalog = get_catalog()
-    markup, count = build_keyboard(context, catalog)
+    markup, count = build_keyboard(catalog)
     await status.edit_text(
         f"{overview_text(catalog)}\n\n{count} models — tap one to make it your first choice:",
         reply_markup=markup,
@@ -147,7 +157,7 @@ async def offer_model_switch(update: Update, context: ContextTypes.DEFAULT_TYPE)
     except Exception as e:
         logger.error("Could not fetch models for fallback UI: %s", e)
         catalog = get_catalog()
-    markup, _count = build_keyboard(context, catalog)
+    markup, _count = build_keyboard(catalog)
     message = getattr(update, "effective_message", None) or update.message  # button presses
     await message.reply_text(
         "🚨 AI analysis failed on every model in the chain.\n\n"
@@ -157,18 +167,18 @@ async def offer_model_switch(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
 
 async def model_choice_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """swm:<index> or swm:auto — set the first-choice model."""
+    """swm:<model token> or swm:auto — set the first-choice model."""
     query = update.callback_query
-    await query.answer()
     arg = query.data.split(":", 1)[1]
     if arg == "auto":
         model = AUTO_MODEL
     else:
-        try:
-            model = context.bot_data.get("model_choices", [])[int(arg)]
-        except (IndexError, ValueError):
+        # The token names the model itself, so a button of an old menu still means its label
+        model = next((m for m in selectable_models(get_catalog()) if model_token(m) == arg), None)
+        if model is None:
             await query.answer("⚠️ List expired — run /models again.", show_alert=True)
             return
+    await query.answer()
     set_current_model(model)
     HEALTH.dead.pop(model, None)  # explicit user choice deserves a fresh try
     HEALTH.cooldown_until.pop(model, None)
