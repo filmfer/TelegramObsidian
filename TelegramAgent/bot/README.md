@@ -59,6 +59,9 @@ data/agent.db              SQLite state (dedup + queues) — outside the vault o
 
 ### Detail levels (caption or command)
 
+`/detail` shows the current level with one button per level; `/detail precise` sets it directly.
+The choice is saved per chat (`data/config.json`) and survives restarts. The old commands below still work.
+
 | Command | Output |
 |---|---|
 | `/summarize` | Quick-reference overview |
@@ -102,26 +105,32 @@ and `BOOK_FULLTEXT` in `.env`.
 
 ### Commands
 
+`/help` lists these by section, `/help <command>` shows usage and an example, and the same list
+fills Telegram's command menu. The single source is `commands_registry.py`.
+
 | Command | Action |
 |---|---|
-| `/text` | Turn every queued text message into **one** note |
-| `/voice` · `/audio` | **One function, two names** — transcribe every queued audio into **one** note; as a **caption** on a voice message or audio file it transcribes immediately (identical for both) |
-| `/queue` | See what's waiting (items expire after `PENDING_QUEUE_TTL_HOURS`, default 24h) |
-| `/disk` | Check vault disk usage & warnings if space < 20% |
-| `/vault` | Verify vault sync health — mount status, write test, disk space, recent notes |
+| **Create notes** | |
+| `/detail [level]` | Choose how detailed notes are (aliases `/summarize` `/detailed` `/precise` `/raw` `/book` `/handwritten`) |
+| `/learn` ⚠️ | Teach the bot your handwriting: photo with caption `/learn` + correct text *(under development)* |
+| `/queue` | Preview what is waiting, with buttons to create the note or clear the queue |
 | `/research <topic>` | Deep web research with cited sources |
+| `/text` | Turn every queued text message into **one** note |
+| `/voice` (alias `/audio`) | Transcribe every queued audio into **one** note; as a **caption** on a voice message or audio file it transcribes immediately |
+| **Search your notes** | |
 | `/ask <question>` | Answer from your vault via a local search index (optional `#Folder` first); reply to an answer to follow up. Private folders are never sent to an AI model |
+| `/colors <style>` | List palettes, fonts and design ideas (hex codes as written in your notes) |
+| `/dashboard` | Rebuild `Recent Notes.md` at the vault root (also refreshed weekly, silently) |
 | `/find <words>` | Search the notes index only (no AI), top 10 titles + paths |
 | `/tools <need>` | List tools/apps and links found in your notes |
-| `/colors <style>` | List palettes, fonts and design ideas (hex codes as written in your notes) |
+| **Maintenance** | |
+| `/export` | Copy the whole vault to the server's persistent volume (owner chat only) |
 | `/models` | List working LLM models, tap to switch instantly |
-| `/organize preview` | Show which sparse category folders would be merged (keyword rules + manual taxonomy; sub-folders preserved) |
-| `/organize` | Propose merges → confirm via inline keyboard → applies with a git commit; sub-category folders move intact under the target |
-| `/image` *(caption on a photo or album)* | **Detailed image analysis** like the link flow — every original image embedded as a gallery in the note; free vision models first, paid Gemini as automatic fallback; your active text model is restored afterwards |
-| `/handwritten` ⚠️ | Handwritten photo → verbatim transcription (pt-PT) *(under development)* |
-| `/learn` ⚠️ | Teach the bot your handwriting: photo + correct text → few-shot reference *(under development)* |
-| `/dashboard` | Rebuild `Recent Notes.md` at the vault root — newest notes per category (auto-refreshed weekly, silently) |
-| `/start` · `/help` | Full usage guide |
+| `/organize [preview]` | Propose merges of sparse category folders → confirm with a button; `preview` only shows the plan |
+| `/status` | One health report (owner chat only), see below. Aliases `/vault` `/vaultsync` `/syncstatus` `/disk` |
+
+Captions, not commands: `/image` on a photo or album gives a **detailed image analysis** with every
+original image embedded as a gallery; `handwritten` transcribes handwriting.
 
 ### Never lose work
 
@@ -130,7 +139,8 @@ and `BOOK_FULLTEXT` in `.env`.
   Override per-send with `--force` in the caption/message.
 - **Queues survive restarts** — `/text` and `/voice` items live in SQLite
   and expire after `PENDING_QUEUE_TTL_HOURS` (default 24h).
-  Queue auto-clears after success or failure — no stuck items.
+  Items leave a queue only when they are in a note (or were already saved); after any
+  failure they stay for another try, until they expire.
 - **10-minute hard cap** — every heavy task has a deadline with a
   "still working" checkpoint; runaway jobs are cancelled cleanly.
 - **Download resilience** — file downloads retry on transient network errors
@@ -146,7 +156,7 @@ and `BOOK_FULLTEXT` in `.env`.
 |---|---|
 | "Something went wrong" on upload | Check `logs/bot.log` for the actual error. Run `/models` to verify AI providers. |
 | "Could not download the file" | Transient network error — the bot auto-retries. Check server outbound connectivity. |
-| Queue stuck at N items | Queues auto-clean after processing. Send the command again to force processing. |
+| Queue stuck at N items | Failed items are kept for retry: send `/text` or `/voice` again, or clear them with `/queue`. |
 | "Could not extract book metadata" | PDF may be encrypted or image-only. Try a text-based PDF or send without `/book`. |
 | Handwriting inaccurate | Use `/learn` first: photo with caption `/learn`, then type correct text in next message. |
 | LLM quota exhausted | Run `/models`. The bot auto-switches to a working free model on quota errors. |
@@ -155,13 +165,14 @@ and `BOOK_FULLTEXT` in `.env`.
 
 ## Vault sync scripts
 
-### `/vault` command (in-bot)
+### `/status` command (in-bot)
 
-Run `/vault` in Telegram to check:
-- Vault accessible (items count)
-- Write test (can the container write?)
-- Disk space (free/total/used %)
-- Notes created in last 24h
+Run `/status` in Telegram. Every check has its own 10 s limit, so a hanging Drive mount is
+reported as "not responding" instead of freezing the bot:
+- Vault mounted, and a write test
+- Notes saved in the last 24 h, searchable notes, queued items, emergency copies
+- Free disk on the server's own volume
+- Risky folders in the vault, current AI model
 
 ### `vault-health.sh` (host)
 
@@ -190,7 +201,7 @@ Full diagnostic with 14 detailed checks including PATH MISMATCH detection betwee
 | `Transport endpoint is not connected` | Bind mount went stale: the rclone mount underneath was restarted while the container kept the old FUSE handle | `docker compose up -d --force-recreate` (or `bash vault-health.sh --fix`) **after** the rclone mount is up |
 | `.env` change has no effect after `docker compose restart` | `restart` does **not** re-read `env_file` — the container keeps its old environment | Use `docker compose up -d --force-recreate` whenever `.env` changes |
 | Variable set but bot behaves as if unset | Duplicate keys in `.env` — **the last occurrence wins** (and a leftover placeholder like `TELEGRAM_CHAT_ID=<TEU_ID_AQUI>` silently breaks the guard) | `grep -n VAR .env` → keep exactly one line; `sed -i '/^VAR=/d' .env && echo "VAR=value" >> .env` |
-| `/vault` or other commands silently dead | Container was mid-rebuild (polling offline), or a **second bot instance** elsewhere is consuming the same token's updates | Check `docker ps -a` for duplicates; `curl api.telegram.org/bot$TOKEN/getWebhookInfo` and confirm no other host polls the token |
+| `/status` or other commands silently dead | Container was mid-rebuild (polling offline), or a **second bot instance** elsewhere is consuming the same token's updates | Check `docker ps -a` for duplicates; `curl api.telegram.org/bot$TOKEN/getWebhookInfo` and confirm no other host polls the token |
 
 **Golden rule:** order of operations after a reboot or rclone restart is
 **rclone mount up → then recreate the container** — never the reverse.
@@ -345,7 +356,7 @@ cd TelegramAgent/bot && docker compose up -d --build
 | Notes written but DB/Drive never syncs; `ls` shows **`Input/output error`** on the mount | The rclone mount has **no VFS cache** — writes don't settle. Fix the unit: add `--vfs-cache-mode writes --buffer-size 64M --vfs-read-ahead 128M --dir-cache-time 1m` to `ExecStart` and `systemctl restart`. No re-auth needed. |
 | `/organize` finds no candidates | All folders are at/above `threshold` or protected — tune `config/category_taxonomy.yaml`. |
 | Voice note gets no answer | Check `GROQ_API_KEY` (Whisper); transcription errors are always reported. |
-| `/disk` | Manual disk report. Proactive alert + inline note warning when free space < `DISK_WARN_THRESHOLD_PCT`%. |
+| Low disk | `/status` reports the server's disk. Proactive alert + inline note warning when free space < `DISK_WARN_THRESHOLD_PCT`%. |
 | Handwritten note transcribed poorly ⚠️ | Feature under development. Retrain with `/learn` (photo → correct text); each sample improves future transcriptions. Illegible words appear as `[?]`. |
 | File rejected with "20MB" message | Telegram's Bot API caps bot downloads at 20MB. The bot now detects this **before** downloading. Compress/split the file or send a platform link instead. |
 | `/queue` shows items but note already created | Fixed in v1.10.1 — items are cleared atomically by ID on success **or** duplicate. If it persists: `docker compose logs telegram-agent | grep 'Queue\\['` shows the lifecycle (added → processing → cleared). |

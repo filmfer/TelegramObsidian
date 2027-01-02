@@ -11,7 +11,7 @@ from pathlib import Path
 from datetime import datetime, timezone
 from typing import List, Optional
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
     AIORateLimiter,
     Application,
@@ -24,6 +24,7 @@ from telegram.ext import (
 )
 
 from access_control import load_allowed_ids, make_guard, require_allowlist
+from commands_registry import COMMANDS, command_help, help_text
 
 from parsers.document_parser import parse_document
 from parsers.link_parser import parse_link, parse_link_with_meta, parse_link_with_images, download_thumbnail
@@ -73,6 +74,7 @@ from llm.analyzer import (
     analyze_content,
 )
 from llm.provider import chat
+from llm.health import HEALTH
 from llm import vault_qa
 from llm.video_summarizer import split_parts, summarize_video
 from parsers.youtube_gemini import transcribe_youtube
@@ -85,11 +87,13 @@ from llm.provider import (
     ProviderRateLimitError,
     _provider_from_model,
     get_current_model,
+    get_detail_level,
     get_refresh_snapshot,
     list_available_models,
     probe_candidates,
     probe_models,
     set_current_model,
+    set_detail_level,
     set_refresh_snapshot,
     usable_providers,
     validate_and_autoswitch,
@@ -114,12 +118,11 @@ from storage.vault_writer import (
     warn_if_not_mountpoint,
     write_note_to_vault,
 )
-from storage.vault_organizer import apply_merge, build_merge_plan, make_keyword_suggester
+from storage.vault_organizer import apply_merge_report, build_merge_plan, make_keyword_suggester
 from storage.dashboard import write_dashboard
 from storage.emergency_export import (
     export_all,
     export_root,
-    note_write_lag,
     scan_hazardous_notes,
 )
 from storage.dedup_store import (
@@ -128,12 +131,13 @@ from storage.dedup_store import (
     compute_file_fingerprint,
     compute_text_fingerprint,
     compute_url_fingerprint,
+    data_dir,
     init_db,
     pending_add,
-    pending_clear,
     pending_delete,
     pending_expire,
     pending_list,
+    saved_stats,
 )
 from notifications import (
     StatusMessage,
@@ -146,7 +150,6 @@ from disk_health import (
     DEFAULT_ALERT_MINUTES,
     disk_alert_text,
     format_disk,
-    free_percent,
     low_disk,
 )
 
@@ -178,8 +181,8 @@ TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 # Vault root — single source of truth in storage.vault_writer. Falls back to
 # /data/vault (the docker-compose bind mount contract), never a relative path.
 VAULT_PATH = get_vault_root()
-# Owner chat for proactive alerts + /vault guard. Normalized to int: Telegram
-# chat ids are ints, and `int != str` would silently block the /vault command
+# Owner chat for proactive alerts + /status and /export guard. Normalized to int: Telegram
+# chat ids are ints, and `int != str` would silently block those commands
 # even when TELEGRAM_CHAT_ID is correctly configured in .env.
 _chat_id_raw = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
 TELEGRAM_CHAT_ID = int(_chat_id_raw) if _chat_id_raw.isdigit() else None
@@ -205,7 +208,18 @@ THUMBNAILS_DIR = Path(VAULT_PATH, "90_Attachments", "thumbnails")
 THUMBNAILS_DIR.mkdir(parents=True, exist_ok=True)
 init_db()  # dedup + pending-queue SQLite store (data/agent.db)
 
-DETAIL_LEVELS = {"summarize", "detailed", "precise", "raw", "book", "handwritten"}
+DETAIL_CHOICES = {
+    "summarize": "quick overview",
+    "detailed": "full study note",
+    "precise": "keep every number and fact",
+    "raw": "your text as it is",
+    "book": "chapter by chapter",
+    "handwritten": "transcribe handwriting",
+}
+MAX_NOTE_CHARS = 40000  # text/voice characters sent to the AI; longer originals are kept in the note
+STATUS_CHECK_TIMEOUT = 10  # s per /status check
+_blocking_tasks: dict = {}  # name -> thread job that may be stuck on the vault mount
+_last_index_sync: Optional[dict] = None  # result of the last note_index_job run
 # Book pipeline tuning
 BOOK_MAX_CHAPTERS = int(os.getenv("BOOK_MAX_CHAPTERS", "60"))
 BOOK_FULLTEXT = os.getenv("BOOK_FULLTEXT", "true").strip().lower() in ("1", "true", "yes")
@@ -240,6 +254,35 @@ def _wants_force(text: Optional[str]) -> bool:
     return bool(text) and "--force" in text.lower()
 
 
+def _msg(update):
+    """The message to answer: also works for button presses (no update.message)."""
+    return getattr(update, "effective_message", None) or update.message
+
+
+def _detail_level(update, default: str) -> str:
+    """The chat's /detail choice, or the caller's default when none was made."""
+    chat = getattr(update, "effective_chat", None)
+    return (get_detail_level(chat.id) if chat else None) or default
+
+
+def _blocking(name: str, fn, *args):
+    """Run fn in a thread. A call still stuck on the mount is joined, not repeated,
+    so hung threads can't pile up and starve the bot."""
+    task = _blocking_tasks.get(name)
+    if task is None or task.done():
+        task = _blocking_tasks[name] = asyncio.ensure_future(asyncio.to_thread(fn, *args))
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+    return asyncio.shield(task)
+
+
+async def _owner_only(update) -> bool:
+    """False (after saying so) outside the owner chat."""
+    if TELEGRAM_CHAT_ID is None or update.effective_chat.id == TELEGRAM_CHAT_ID:
+        return True
+    await _msg(update).reply_text("This command is not available in this chat.")
+    return False
+
+
 async def _reject_duplicate(update: Update, fingerprint: str, force: bool) -> bool:
     """Return True (and notify the user) if this content was already saved."""
     if not fingerprint or force:
@@ -247,7 +290,7 @@ async def _reject_duplicate(update: Update, fingerprint: str, force: bool) -> bo
     dup = await acheck_duplicate(fingerprint)
     if not dup:
         return False
-    await update.message.reply_text(
+    await _msg(update).reply_text(
         "⚠️ This content was already saved:\n"
         f"📂 {dup['note_path']} ({dup['created_at']})\n\n"
         "Send it again with `--force` in the caption to create it anyway."
@@ -272,361 +315,214 @@ async def _fetch_thumbnail(img_url: str, slug: str) -> str:
 # ---- Command handlers ----
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        "🤖 Obsidian Knowledge Agent ready.\n\n"
-        "Send me:\n"
-        "• Documents (PDF/DOCX/XLSX/TXT/JSON/MD/CSV/EML)\n"
-        "• E-books (EPUB/MOBI/AZW/DJVU/FB2/LIT) → deep study notes\n"
-        "• Links (https://…)\n"
-        "• Photos/screenshots 🖼️ — caption /image for detailed analysis\n"
-        "• Plain text thoughts — queued, then /text creates the note\n"
-        "• Voice messages 🎙️ — queued, then /voice transcribes & notes\n\n"
-        "/image — (caption on a photo/album) detailed analysis + all\n"
-        "        original images embedded as a gallery in the note\n"
-        "/text — build a note from queued text messages\n"
-        "/voice · /audio — transcribe queued audio into one note; used as a\n"
-        "        caption on a voice message or audio file it transcribes\n"
-        "        immediately (same behaviour for both)\n"
-        "/queue — see what's waiting\n"
-        "/research <topic> — deep web research, cited sources\n"
-        "/ask <question> — ask your notes (optional #Folder first); reply to an answer to follow up\n"
-        "/find <words> — search your notes (no AI)\n"
-        "/tools <need> — tools/apps/links saved in your notes\n"
-        "/colors <style> — palettes, fonts and design ideas from your notes\n"
-        "Detail levels: /summarize /detailed /precise /raw /book /handwritten\n"
-        "(handwritten = transcribe handwritten notes, pt-PT; /learn first to train)\n"
-        "LLM models: /models\n"
-        "/disk — check vault disk space\n"
-        "/vault — verify vault sync health (rclone mount + write test)\n"
-        "/vaultsync — deep sync check (mountpoint, write, hazards)\n"
-        "/syncstatus — estado do watchdog de sync imediato p/ GDrive\n"
-        "/syncstatus force — força rclone copy completo ao Drive\n"
-        "/export — snapshot do vault ao volume persistente\n"
-        "/organize preview — tidy sparse categories into broad ones (plan only)\n"
-        "/organize — apply the proposed category merges (asks confirmation)\n"
-        "/dashboard — rebuild the \"Recent Notes\" note (newest per category)\n\n"
-        "Duplicates are detected automatically — send with '--force' to override."
+    await update.effective_message.reply_text(
+        "🤖 Obsidian Knowledge Agent is ready.\n"
+        "Send me a link, document, photo, video, voice or text and I'll make a note.\n"
+        "Send /help to see every command."
     )
 
 
-async def vault_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Check vault health: mount status, write access, disk space."""
-    import subprocess
+async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = command_help(context.args[0]) if context.args else help_text()
+    await update.effective_message.reply_text(text)
 
-    chat_id = update.effective_chat.id
-    if TELEGRAM_CHAT_ID is not None and chat_id != TELEGRAM_CHAT_ID:
-        return  # not the owner chat — ignore silently
 
-    await update.message.reply_text("🔍 Checking vault health…")
+# ---- /status: one health report; no check may block the bot ----
 
-    checks = []
-    healthy = True
-
-    # 1. Check vault is accessible
+def _vault_mounted() -> Optional[bool]:
+    """True/False from /proc/mounts, None where there is no /proc (local dev)."""
     try:
-        result = subprocess.run(
-            ["ls", "-1", str(VAULT_PATH)],
-            capture_output=True, text=True, timeout=10
-        )
-        if result.returncode == 0:
-            items = result.stdout.strip().split("\n")
-            checks.append(f"✅ Vault accessible ({len(items)} items)")
-        else:
-            checks.append("❌ Vault NOT accessible (Transport endpoint disconnected)")
-            healthy = False
-    except Exception as e:
-        checks.append(f"❌ Vault check failed: {e}")
-        healthy = False
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            target = str(Path(VAULT_PATH))
+            return any(line.split()[1:2] == [target] for line in f)
+    except FileNotFoundError:
+        return None
 
-    # 2. Check write access
+
+def _write_probe() -> None:
+    probe = Path(VAULT_PATH, f".status_probe_{time.time_ns()}")
+    probe.write_text("ok", encoding="utf-8")
+    probe.unlink()
+
+
+def _queue_counts(chat_id: int) -> tuple:
+    pending_expire(PENDING_QUEUE_TTL_HOURS)
+    return len(pending_list(chat_id, "text")), len(pending_list(chat_id, "voice"))
+
+
+def _count_copies() -> int:
+    root = export_root()
+    return sum(1 for _ in root.rglob("*.md")) if root.is_dir() else 0
+
+
+def _server_disk() -> tuple:
+    """(summary, low) of the server volume; the Drive mount would report Google's numbers."""
+    path = str(data_dir())
+    return format_disk(path), low_disk(path)
+
+
+async def _status_check(name: str, fn, *args) -> tuple:
+    """(value, None), or (None, why it failed) within STATUS_CHECK_TIMEOUT seconds."""
     try:
-        test_file = Path(VAULT_PATH) / f".vault_check_{int(time.time())}.txt"
-        test_file.write_text("ok")
-        test_file.unlink()
-        checks.append("✅ Write test passed")
+        return await asyncio.wait_for(_blocking(name, fn, *args), STATUS_CHECK_TIMEOUT), None
+    except asyncio.TimeoutError:
+        return None, "not responding"
     except Exception as e:
-        checks.append(f"❌ Write test failed: {e}")
-        healthy = False
+        logger.warning("Status check %s failed: %s", name, e)
+        return None, f"failed ({redact(e)})"
 
-    # 3. Check disk space
-    try:
-        stat = os.statvfs(str(VAULT_PATH))
-        free_gb = (stat.f_bavail * stat.f_frsize) / (1024**3)
-        total_gb = (stat.f_blocks * stat.f_frsize) / (1024**3)
-        pct = (stat.f_blocks - stat.f_bavail) / stat.f_blocks * 100
-        checks.append(f"💾 Disk: {free_gb:.1f}GB free / {total_gb:.1f}GB total ({pct:.0f}% used)")
-        if free_gb < 1:
-            checks.append("⚠️ Low disk space!")
-            healthy = False
-    except Exception as e:
-        checks.append(f"⚠️ Disk check failed: {e}")
 
-    # 4. Count recent notes
-    try:
-        recent = 0
-        cutoff = time.time() - 86400  # 24h
-        for f in Path(VAULT_PATH).rglob("*.md"):
-            if f.stat().st_mtime > cutoff:
-                recent += 1
-        checks.append(f"📝 Notes created (24h): {recent}")
-    except Exception as e:
-        logger.warning(f"Vault note-count check failed: {e}")
+async def _status_report(chat_id: int) -> str:
+    checks = (
+        ("mounted", _vault_mounted), ("write", _write_probe), ("saved", saved_stats),
+        ("index", note_index.note_count), (f"queue-{chat_id}", _queue_counts, chat_id),
+        ("copies", _count_copies), ("disk", _server_disk),
+        ("hazards", scan_hazardous_notes, VAULT_PATH), ("model", get_current_model),
+    )
+    mounted, write, saved, index, queue, copies, disk, hazards, model = await asyncio.gather(
+        *(_status_check(*c) for c in checks))
+    lines, hints = [], []
+    remount = ("On the server run: systemctl restart rclone-mount, "
+               "then docker compose up -d --force-recreate")
 
-    # 5. Emergency-export mirror status (v1.12 safety net)
-    try:
-        mirrored_count = export_root()
-        n = sum(1 for _ in mirrored_count.rglob("*.md")) if mirrored_count.is_dir() else 0
-        checks.append(f"🛟 Emergency mirror: {n} notes" if mirrored_count.is_dir() else "🛟 Emergency mirror: not initialized")
-    except Exception as e:
-        logger.warning(f"Emergency mirror status check failed: {e}")
+    def add(ok: bool, text: str, hint: str = "") -> None:
+        lines.append(f"{'✅' if ok else '❌'} {text}")
+        if not ok and hint and hint not in hints:
+            hints.append(hint)
 
-    # 6. Hazardous dirs inside the vault (secrets synced to Drive risk)
-    try:
-        hazards = scan_hazardous_notes(VAULT_PATH)
-        if hazards:
-            healthy = False
-            checks.append(
-                f"🚨 Hazardous dir inside vault: {', '.join(hazards)} — "
-                "may contain secrets (.env/rclone.conf) being synced to Drive. "
-                "Remove them from the vault and rotate the credentials."
-            )
-    except Exception as e:
-        logger.warning(f"Hazard scan failed: {e}")
+    drive_hint = f"The Google Drive folder is not working. {remount}"
+    if mounted[1]:
+        add(False, f"Vault drive: {mounted[1]}", drive_hint)
+    elif mounted[0] is None:
+        lines.append("ℹ️ Vault drive: mount check not available on this system")
+    else:
+        add(mounted[0], "Vault drive: mounted" if mounted[0] else "Vault drive: NOT mounted", drive_hint)
+    add(not write[1], f"Write test: {write[1] or 'passed'}", drive_hint)
 
-    # Build response
-    status = "✅ HEALTHY" if healthy else "❌ ISSUES FOUND"
-    response = f"🏥 Vault Health: {status}\n\n" + "\n".join(checks)
+    if saved[1]:
+        add(False, f"Saved notes: {saved[1]}", "The bot's own database has a problem — check its logs.")
+    else:
+        count, last = saved[0]
+        when = f" (last: {last[:16].replace('T', ' ')})" if last else ""
+        add(True, f"Notes saved in the last 24 h: {count}{when}")
 
-    if not healthy:
-        response += (
-            "\n\n🔧 If the vault/sync is the issue, on the HOST run:\n"
-            "  mount | grep rclone\n"
-            "  systemctl status rclone-gdrive --no-pager | head\n"
-            "  docker inspect obsidian-agent --format '{{range .Mounts}}{{.Source}}->{{.Destination}} {{end}}'\n"
-            "  rclone ls gdrive: --max-depth 1\n"
-        )
+    if index[1]:
+        add(False, f"Searchable notes: {index[1]}", "Search (/ask, /find) may not work for now.")
+    else:
+        note = ""
+        if NOTE_INDEX_MINUTES <= 0:
+            note = " (automatic indexing is off)"
+        elif _last_index_sync is None:
+            note = " (still filling — the first indexing pass has not finished)"
+        elif _last_index_sync.get("errors"):
+            note = " (the last indexing pass could not read everything)"
+        add(True, f"Searchable notes: {index[0]}{note}")
 
-    await update.message.reply_text(response)
+    if queue[1]:
+        add(False, f"Queue: {queue[1]}", "The bot's own database has a problem — check its logs.")
+    else:
+        add(True, f"Queued: {queue[0][0]} text, {queue[0][1]} audio")
+    add(not copies[1], f"Emergency copies: {copies[1] or copies[0]}",
+        "The backup copies on the server could not be read — check its logs.")
+
+    if disk[1]:
+        add(False, f"Server disk: {disk[1]}", "Check the server's disk.")
+    else:
+        add(not disk[0][1], f"Server disk: {disk[0][0]}",
+            "Free up space on the server, or new notes may fail to save.")
+
+    if hazards[1]:
+        add(False, f"Risky folders check: {hazards[1]}", drive_hint)
+    else:
+        found = ", ".join(hazards[0])
+        add(not found, f"Risky folders in the vault: {found or 'none'}",
+            "Those folders are synced to Google Drive and may hold passwords — move them out.")
+
+    current = "?" if model[1] else ("Auto" if model[0] == AUTO_MODEL else model[0])
+    lines.append(f"🤖 AI model: {current} · last answer from: {HEALTH.last_ok or 'none since restart'}")
+
+    problems = sum(line.startswith("❌") for line in lines)
+    verdict = f"⚠️ {problems} problem(s)" if problems else "✅ All good"
+    text = f"🏥 Status: {verdict}\n\n" + "\n".join(lines)
+    if hints:
+        text += "\n\nWhat to do:\n" + "\n".join(f"• {h}" for h in hints)
+    return text
+
+
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await _owner_only(update):
+        return
+    message = _msg(update)
+    status = StatusMessage(await message.reply_text("🔍 Checking…"))
+    report = await _status_report(update.effective_chat.id)
+    words = (message.text or "").lower().split()
+    if words and words[0].startswith("/syncstatus") and "force" in words[1:]:
+        report += ("\n\nℹ️ Notes go to Google Drive automatically — "
+                   "nothing needs to be forced.")
+    await status.update(report)
 
 
 async def export_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Manual /export — mirror the whole vault into the persistent volume."""
-    chat_id = update.effective_chat.id
-    if TELEGRAM_CHAT_ID is not None and chat_id != TELEGRAM_CHAT_ID:
-        return  # not the owner chat — ignore silently
-    await update.message.reply_text("📦 Exporting vault snapshot to persistent volume…")
+    if not await _owner_only(update):
+        return
+    status = StatusMessage(
+        await _msg(update).reply_text("📦 Copying the vault to the server's disk…"))
     try:
-        result = await asyncio.to_thread(export_all)
-        if result["errors"]:
-            await update.message.reply_text(
-                f"🛟 Export finished with {len(result['errors'])} error(s): "
-                f"{result['files']} files, {result['bytes']} bytes total.\n"
-                f"First error: {result['errors'][0]}"
-            )
-        else:
-            await update.message.reply_text(
-                f"🛟 Export complete: {result['files']} files, "
-                f"{(result['bytes'] / 1048576):.1f} MB → {export_root()}"
-            )
+        await run_with_deadline(status, _export_job(status))
     except Exception as e:
         logger.error(f"Export command failed: {e}", exc_info=True)
-        await update.message.reply_text("❌ Export failed. The error was logged.")
+        await status.fail("Export failed. The error was logged.")
 
 
-async def vaultsync_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Deeper /vaultsync health: mount, write test, note lag, hazards, host hints."""
+async def _export_job(status):
+    result = await _blocking("export", export_all)
+    if result["errors"]:
+        await status.update(
+            f"🛟 Export finished with {len(result['errors'])} error(s): "
+            f"{result['files']} files, {result['bytes']} bytes total.\n"
+            f"First error: {result['errors'][0]}"
+        )
+    else:
+        await status.update(
+            f"🛟 Export complete: {result['files']} files, "
+            f"{(result['bytes'] / 1048576):.1f} MB → {export_root()}"
+        )
+
+
+def _save_detail(chat_id: int, level: str) -> str:
+    if not set_detail_level(chat_id, level):
+        return "❌ Could not save the detail level — the server's disk may be full."
+    return f"✅ Detail level set to: {level} ({DETAIL_CHOICES[level]})"
+
+
+async def detail_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/detail [level]; the old /precise, /raw, … set their level directly."""
+    message = _msg(update)
     chat_id = update.effective_chat.id
-    if TELEGRAM_CHAT_ID is not None and chat_id != TELEGRAM_CHAT_ID:
-        return  # not the owner chat — ignore silently
-
-    await update.message.reply_text("🔍 Running vault-sync deep check…")
-
-    lines: List[str] = []
-    issues = 0
-
-    # A. Is /data/vault an actual mountpoint?
-    try:
-        with open("/proc/mounts", "r", encoding="utf-8") as f:
-            is_mount = any(
-                len(p) > 1 and p[1] == str(Path(VAULT_PATH))
-                for p in (line.split() for line in f)
-            )
-        lines.append(f"🔗 Mountpoint /data/vault: {'✅ yes' if is_mount else '❌ no'}")
-        if not is_mount:
-            issues += 1
-            lines.append("   → notes would sit in the container layer, never reaching Drive")
-    except FileNotFoundError:
-        lines.append("ℹ️  /proc/mounts unavailable (local dev) — skipping mountpoint check")
-
-    # B. Write test
-    try:
-        probe = Path(VAULT_PATH) / f".sync_probe_{int(time.time())}.txt"
-        probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        lines.append("✍️  Write test: ✅")
-    except Exception as e:
-        issues += 1
-        lines.append(f"✍️  Write test: ❌ {e}")
-
-    # C. How many notes in the last 24h?
-    recent = await asyncio.to_thread(note_write_lag, 1)
-    lines.append(f"📝 Notes written in last 24h: {recent}")
-    if recent == 0:
-        issues += 1
-        lines.append("   → filter may be 0 for legit reasons; if you DID send notes see above")
-
-    # D. Hazardous dirs (secrets synced to Drive)
-    try:
-        hazards = scan_hazardous_notes(VAULT_PATH)
-        if hazards:
-            issues += 1
-            lines.append(
-                f"🚨 Hazard: {', '.join(hazards)} inside vault — "
-                "∘ .env / rclone.conf could be exposed on Google Drive"
-            )
-        else:
-            lines.append("🧹 No hazardous dirs found inside the vault")
-    except Exception as e:
-        logger.warning(f"Hazard scan failed: {e}")
-
-    verdict = "✅ SYNC HEALTHY" if issues == 0 else f"⚠️ {issues} issue(s)"
-    response = f"🧭 VaultSync: {verdict}\n\n" + "\n".join(lines)
-
-    if issues:
-        response += (
-            "\n\n🔧 On the HOST, realign the chain:\n"
-            "  mount | grep rclone\n"
-            "  systemctl status rclone-gdrive --no-pager | head\n"
-            "  docker inspect obsidian-agent --format "
-            "'{{range .Mounts}}{{.Source}}->{{.Destination}} {{\"\\n\"}}{{end}}'\n"
-            "  # if bind source ≠ rclone mount point:\n"
-            "  #   add OBSIDIAN_VAULT_HOST_PATH=<rclone mount> to .env\n"
-            "  docker compose up -d\n"
-        )
-    await update.message.reply_text(response, disable_web_page_preview=True)
+    words = (message.text or "").split()
+    level = words[0].lstrip("/").split("@")[0].lower() if words else ""
+    if level not in DETAIL_CHOICES:
+        level = context.args[0].lower() if context.args else ""
+    if level in DETAIL_CHOICES:
+        await message.reply_text(_save_detail(chat_id, level))
+        return
+    current = get_detail_level(chat_id) or "not chosen (depends on what you send)"
+    head = f"Unknown level “{level[:20]}”.\n" if level else ""
+    rows = [[InlineKeyboardButton(f"{name} — {hint}", callback_data=f"det:{name}")]
+            for name, hint in DETAIL_CHOICES.items()]
+    await message.reply_text(
+        f"{head}Current detail level: {current}\nTap one to change it:",
+        reply_markup=InlineKeyboardMarkup(rows),
+    )
 
 
-async def syncstatus_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Report the immediate-sync watchdog health; optionally force a full push.
-
-    /syncstatus            → show watchdog + mount status
-    /syncstatus force      → run a full `rclone copy` of the vault to Drive
-
-    Notes: the bot runs on the same Ubuntu host as the rclone mount, so it can
-    inspect the local systemd service and invoke rclone directly.
-    """
-    chat_id = update.effective_chat.id
-    if TELEGRAM_CHAT_ID is not None and chat_id != TELEGRAM_CHAT_ID:
-        return  # not the owner chat — ignore silently
-
-    text = (update.message.text or "").strip().lower()
-    force = "force" in text
-
-    await update.message.reply_text("🔎 Checking immediate-sync watchdog…")
-
-    lines: List[str] = []
-    issues = 0
-    import shutil
-    import subprocess
-
-    # 1. Service active?
-    svc = "sync-immediate"
-    if shutil.which("systemctl"):
-        try:
-            out = subprocess.run(
-                ["systemctl", "is-active", svc], capture_output=True, text=True, timeout=10
-            ).stdout.strip()
-        except Exception as e:
-            out = f"error:{e}"
-        ok = out in ("active", "activating")
-        lines.append(f"🛡️  Watchdog {svc}: {'✅ active' if ok else f'❌ {out}'}")
-        if not ok:
-            issues += 1
-            lines.append("   → restart:  systemctl restart sync-immediate")
-    else:
-        lines.append("ℹ️  systemctl not available — watchdog status unknown")
-
-    # 2. Last sync activity from the watchdog log
-    log = "/var/log/sync-immediate.log"
-    if Path(log).exists():
-        try:
-            tail = subprocess.run(
-                ["tail", "-3", log], capture_output=True, text=True, timeout=10
-            ).stdout.strip().splitlines()
-            if tail:
-                lines.append("📜 Last watchdog entries:")
-                lines.extend(f"    {t}" for t in tail)
-        except Exception as e:
-            lines.append(f"⚠️  Could not read {log}: {e}")
-    else:
-        lines.append("ℹ️  No watchdog log yet — service may not have written")
-
-    # 3. Mountpoint present?
-    try:
-        with open("/proc/mounts", "r", encoding="utf-8") as f:
-            is_mount = any(
-                len(p) > 1 and p[1] == str(Path(VAULT_PATH))
-                for p in (line.split() for line in f)
-            )
-        lines.append(f"🔗 Mountpoint {VAULT_PATH}: {'✅' if is_mount else '❌ missing'}")
-        if not is_mount:
-            issues += 1
-    except FileNotFoundError:
-        lines.append("ℹ️  /proc/mounts unavailable (local dev)")
-
-    # 4. Optional: force a full push
-    if force:
-        lines.append("🚀 Full sync requested — running rclone copy…")
-        proc = await asyncio.create_subprocess_exec(
-            "rclone", "copy", str(VAULT_PATH), "gdrive:",
-            "--config", "/root/.config/rclone/rclone.conf",
-            "--transfers", "6",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        # communicate() drains the pipe while waiting; wait() + PIPE can deadlock
-        # once rclone's output fills the OS pipe buffer.
-        try:
-            out, _ = await asyncio.wait_for(proc.communicate(), timeout=900)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            out = b""
-            issues += 1
-            lines.append("❌ rclone copy timed out after 15 min (killed).")
-        else:
-            if proc.returncode == 0:
-                lines.append("✔  rclone copy finished.")
-            else:
-                issues += 1
-                lines.append(f"❌ rclone copy failed (exit {proc.returncode}).")
-        last = out.decode("utf-8", "ignore").splitlines()[-4:]
-        if last:
-            logger.info("syncstatus force rclone output tail: %s", " | ".join(last))
-            lines.extend(f"    {t}" for t in last)
-
-    verdict = "✅ immediate-sync OK" if issues == 0 else f"⚠️ {issues} issue(s)"
-    response = f"⚡ SyncStatus: {verdict}\n\n" + "\n".join(lines)
-
-    if issues:
-        response += (
-            "\n\n🔧 On the HOST:\n"
-            "  systemctl restart sync-immediate\n"
-            "  tail -f /var/log/sync-immediate.log\n"
-        )
-    # Plain text on purpose: log/rclone lines contain _ * ` that break Markdown parsing.
-    await update.message.reply_text(response, disable_web_page_preview=True)
-
-
-async def set_detail_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    level = update.message.text.lstrip("/").strip().lower()
-    if level in DETAIL_LEVELS:
-        context.user_data["detail_level"] = level
-        await update.message.reply_text(f"✅ Detail level set to: {level}")
-    else:
-        await update.message.reply_text(
-            "❌ Unknown level. Use /summarize, /detailed, /precise, /raw, or /book."
-        )
+async def detail_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    level = query.data.split(":", 1)[1]
+    if level in DETAIL_CHOICES:
+        await query.edit_message_text(_save_detail(update.effective_chat.id, level))
 
 
 # ---- Message handlers ----
@@ -696,6 +592,10 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
         getattr(doc, "mime_type", None), getattr(doc, "file_size", None),
         getattr(update.message, "media_group_id", None),
     )
+    # A video sent "as a file" belongs to the video pipeline (which rate-limits itself).
+    if (getattr(doc, "mime_type", None) or "").lower().startswith("video/"):
+        await handle_video(update, context)
+        return
     user_id = update.effective_user.id if update.effective_user else 0
     if await _rate_limited_reply(update, user_id):
         return
@@ -713,7 +613,7 @@ async def handle_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
     detail_level = (
         derive_detail_level(caption)
         if caption
-        else context.user_data.get("detail_level", "detailed")
+        else _detail_level(update, "detailed")
     )
 
     # --- MIME routing: audio/image files sent as documents go to the right pipeline ---
@@ -768,13 +668,12 @@ async def _queue_document_as_voice(update, context):
         return
     # Caption /audio → transcribe & create the note immediately (like /image).
     if caption.lower().lstrip("/").startswith(("audio", "voice")):
-        status = StatusMessage(await update.message.reply_text("🎙️ Transcribing audio…"))
         item = {
             "id": 0,
             "content": _staging_content(str(local_path), getattr(media, "file_id", "")),
             "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        await run_with_deadline(status, _voice_queue_job(update, context, [item], status))
+        await _process_queue("voice", update, context, now=item)
         return
     n = await asyncio.to_thread(
         pending_add, chat_id, "voice",
@@ -1014,7 +913,7 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     staging.mkdir(parents=True, exist_ok=True)
     try:
         file_obj = await photo.get_file()
-        hw_path = await file_obj.download_to_drive(staging)
+        hw_path = await _download_into(photo, file_obj, staging)
     except Exception as e:
         logger.error(f"/learn photo download failed: {e}")
         await update.message.reply_text("❌ Could not download the photo. Try again.")
@@ -1029,112 +928,67 @@ async def learn_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def text_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Combine every queued text message into one structured note."""
-    chat_id = update.effective_chat.id
-    await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
-    items = await asyncio.to_thread(pending_list, chat_id, "text")
-    if not items:
-        await update.message.reply_text(
-            "📭 No queued text messages. Send me plain text first, then /text."
-        )
-        return
-
-    combined = "\n\n---\n\n".join(
-        f"[{it['received_at']}]\n{it['content']}" for it in items
-    )
-    detail = context.user_data.get("detail_level", "detailed")
-    status = StatusMessage(
-        await update.message.reply_text(f"📝 Creating your note from {len(items)} messages…")
-    )
-    logger.info(
-        "Queue[text] chat=%s: processing %d item(s) (ids=%s)",
-        chat_id, len(items), [it["id"] for it in items],
-    )
-    ids = [it["id"] for it in items]
-    result = None
-    try:
-        # run_with_deadline() returns the TIMEOUT sentinel (never raises for
-        # timeouts) — see notifications.py for why it's an object() compared
-        # with `is`. On timeout we return EARLY, deliberately skipping the
-        # queue cleanup below, so the items stay queued for a later /text.
-        result = await run_with_deadline(
-            status, _text_note_job(update, context, combined[:12000], detail, status)
-        )
-        if result is TIMEOUT:
-            logger.warning("Queue[text] chat=%s: timed out — items kept for retry", chat_id)
-            return
-    except Exception as e:
-        logger.error(
-            "Queue[text] chat=%s: unrecoverable error — items will be cleared",
-            chat_id, exc_info=True,
-        )
-        if not getattr(e, "handled", False):
-            await status.fail(f"❌ Could not create the note: {redact(e)}")
-        # Fall through to cleanup below (terminal failure — keep queue cleared).
-    # Terminal outcome (True, "duplicate", or unrecoverable error) → clear the queue.
-    # Items are kept ONLY on timeout (handled in the branch above).
-    if result is True or result == "duplicate" or result is None:
-        deleted = await asyncio.to_thread(pending_delete, ids)
-        if deleted == 0 and ids:
-            logger.warning(
-                "Queue[text] chat=%s: pending_delete cleared 0 — fallback pending_clear",
-                chat_id,
-            )
-            deleted = await asyncio.to_thread(pending_clear, chat_id, "text")
-        logger.info(
-            "Queue[text] chat=%s: cleared %d item(s) after outcome=%r",
-            chat_id, deleted, result,
-        )
+    await _process_queue("text", update, context)
 
 
 async def voice_note_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Transcribe every queued audio, merge, and create one note."""
-    chat_id = update.effective_chat.id
-    await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
-    items = await asyncio.to_thread(pending_list, chat_id, "voice")
-    if not items:
-        await update.message.reply_text(
-            "📭 No queued audio messages. Send me a voice note first, then /voice."
-        )
-        return
+    await _process_queue("voice", update, context)
 
-    status = StatusMessage(
-        await update.message.reply_text(f"🎙️ Transcribing {len(items)} audio(s)…")
-    )
-    logger.info(
-        "Queue[voice] chat=%s: processing %d item(s) (ids=%s)",
-        chat_id, len(items), [it["id"] for it in items],
-    )
-    ids = [it["id"] for it in items]
+
+async def _process_queue(kind: str, update, context, now: Optional[dict] = None):
+    """Turn the queued texts/audios (or `now`, an audio captioned /voice) into one note.
+
+    Items leave the queue only once they are in a note or already saved; after
+    any failure they stay (until they expire) so nothing the user sent is lost.
+    """
+    message = _msg(update)
+    chat_id = update.effective_chat.id
+    if now is None:
+        await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
+        items = await asyncio.to_thread(pending_list, chat_id, kind)
+        if not items:
+            what = "text messages. Send me plain text" if kind == "text" \
+                else "audio messages. Send me a voice note"
+            await message.reply_text(f"📭 No queued {what} first, then /{kind}.")
+            return
+        start = (f"📝 Creating your note from {len(items)} messages…" if kind == "text"
+                 else f"🎙️ Transcribing {len(items)} audio(s)…")
+    else:
+        items, start = [now], "🎙️ Transcribing audio…"
+    status = StatusMessage(await message.reply_text(start))
+    logger.info("Queue[%s] chat=%s: processing %d item(s) (ids=%s)",
+                kind, chat_id, len(items), [it["id"] for it in items])
     result = None
     try:
-        # Same timeout contract as the text queue above: TIMEOUT → early
-        # return so queued voice items survive for a later /voice retry.
-        result = await run_with_deadline(status, _voice_queue_job(update, context, items, status))
-        if result is TIMEOUT:
-            logger.warning("Queue[voice] chat=%s: timed out — items kept for retry", chat_id)
-            return
+        if kind == "text":
+            combined = "\n\n---\n\n".join(
+                f"[{it['received_at']}]\n{it['content']}" for it in items)
+            job = _text_note_job(
+                update, context, combined, _detail_level(update, "detailed"), status)
+        else:
+            job = _voice_queue_job(update, context, items, status)
+        # Returns the TIMEOUT sentinel (never raises) when the deadline is hit.
+        result = await run_with_deadline(status, job)
     except Exception as e:
-        logger.error(
-            "Queue[voice] chat=%s: unrecoverable error — items will be cleared",
-            chat_id, exc_info=True,
-        )
-        if not getattr(e, "handled", False):
-            await status.fail(f"❌ Could not create the note: {redact(e)}")
-        # Fall through to cleanup below (terminal failure — keep queue cleared).
-    # Terminal outcome (True, "duplicate", or unrecoverable error) → clear the queue.
-    # Items are kept ONLY on timeout (handled in the branch above).
-    if result is True or result == "duplicate" or result is None:
-        deleted = await asyncio.to_thread(pending_delete, ids)
-        if deleted == 0 and ids:
-            logger.warning(
-                "Queue[voice] chat=%s: pending_delete cleared 0 — fallback pending_clear",
-                chat_id,
-            )
-            deleted = await asyncio.to_thread(pending_clear, chat_id, "voice")
-        logger.info(
-            "Queue[voice] chat=%s: cleared %d item(s) after outcome=%r",
-            chat_id, deleted, result,
-        )
+        logger.error("Queue[%s] chat=%s: failed — items kept", kind, chat_id, exc_info=True)
+        why = "" if getattr(e, "handled", False) else f": {redact(e)}"
+        await status.fail(f"Could not create the note{why}")
+
+    saved = result is True or result == "duplicate"
+    done = [it for it in items if saved and not it.get("failed")]
+    keep = [it for it in items if it not in done]
+    if now is None:
+        await asyncio.to_thread(pending_delete, [it["id"] for it in done])
+    else:  # never queued so far: queue it now, or the audio would be lost
+        for it in keep:
+            await asyncio.to_thread(pending_add, chat_id, kind, it["content"])
+    logger.info("Queue[%s] chat=%s: removed %d, kept %d (outcome=%r)",
+                kind, chat_id, len(done), len(keep), "timeout" if result is TIMEOUT else result)
+    if keep:
+        await message.reply_text(
+            f"Your messages are still in the queue — try again with /{kind}")
+
 
 async def _voice_queue_job(update, context, items, status):
     """Transcribe queued audio files sequentially, then build a merged note.
@@ -1153,6 +1007,7 @@ async def _voice_queue_job(update, context, items, status):
             if re_path:
                 path = re_path
             else:
+                item["failed"] = True
                 transcripts.append(
                     f"[{item.get('received_at', '?')}]\n"
                     "(staging file missing and not re-downloadable)"
@@ -1165,6 +1020,7 @@ async def _voice_queue_job(update, context, items, status):
                 any_transcribed = True
             transcripts.append(f"[{item.get('received_at', '?')}]\n{text}")
         except TranscriptionError as e:
+            item["failed"] = True
             logger.error(f"Queued audio {i} transcription failed: {e}")
             transcripts.append(
                 f"[{item.get('received_at', '?')}]\n(transcription failed: {e})"
@@ -1173,21 +1029,21 @@ async def _voice_queue_job(update, context, items, status):
     # Never create a bogus "missing staging files" note.
     if not any_transcribed:
         await status.fail(
-            "None of the queued audio could be transcribed — the files are "
-            "unavailable and could not be re-downloaded. Send the audio again."
+            "None of the audio could be transcribed — the files are missing "
+            "or transcription failed."
         )
         return False
 
     full_transcript = "\n\n---\n\n".join(transcripts).strip()
-    summary_src = full_transcript[:12000]  # bounded excerpt for the LLM
-    detail = context.user_data.get("detail_level", "detailed")
+    summary_src = full_transcript[:MAX_NOTE_CHARS]  # bounded excerpt for the LLM
+    detail = _detail_level(update, "detailed")
     await status.update("✍️ Creating your note…")
     result = await analyze_and_save(
         update, context, summary_src, detail,
         source="telegram-voice::queued batch",
         source_type="voice",
         source_kind="text",
-        fingerprint=compute_text_fingerprint(summary_src),
+        fingerprint=compute_text_fingerprint(full_transcript),
         raw_text=full_transcript,
     )
 
@@ -1195,7 +1051,7 @@ async def _voice_queue_job(update, context, items, status):
     if result:
         for item in items:
             p, _ = _staging_entry(item.get("content", ""))
-            if not p:
+            if not p or item.get("failed"):
                 continue
             try:
                 Path(p).unlink(missing_ok=True)
@@ -1204,19 +1060,68 @@ async def _voice_queue_job(update, context, items, status):
     return result
 
 
-async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Show how many items are waiting in the /text and /voice queues."""
-    chat_id = update.effective_chat.id
+def _queue_view(texts: list, voices: list) -> tuple:
+    """(text, buttons) for /queue."""
+    lines = ["📋 Queued for this chat:", f"📝 Text: {len(texts)}"]
+    lines += [f"  • {' '.join(it['content'].split())[:60]}" for it in texts[:5]]
+    if len(texts) > 5:
+        lines.append(f"  … and {len(texts) - 5} more")
+    lines += [f"🎙️ Audio: {len(voices)}", "", f"Items expire after {PENDING_QUEUE_TTL_HOURS}h."]
+    rows = []
+    if texts:
+        rows.append([InlineKeyboardButton("Create text note", callback_data="que:text")])
+    if voices:
+        rows.append([InlineKeyboardButton("Create audio note", callback_data="que:voice")])
+    if rows:
+        rows.append([InlineKeyboardButton("Clear queue", callback_data="que:clear")])
+    return "\n".join(lines), InlineKeyboardMarkup(rows) if rows else None
+
+
+async def _queued(chat_id: int) -> tuple:
     await asyncio.to_thread(pending_expire, PENDING_QUEUE_TTL_HOURS)
-    texts = await asyncio.to_thread(pending_list, chat_id, "text")
-    voices = await asyncio.to_thread(pending_list, chat_id, "voice")
-    await update.message.reply_text(
-        f"📋 Queued for this chat:\n"
-        f"📝 Text: {len(texts)} → /text to process\n"
-        f"🎙️ Audio: {len(voices)} → /voice to process\n\n"
-        "Items expire after "
-        f"{PENDING_QUEUE_TTL_HOURS}h."
-    )
+    return (await asyncio.to_thread(pending_list, chat_id, "text"),
+            await asyncio.to_thread(pending_list, chat_id, "voice"))
+
+
+async def queue_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Show the /text and /voice queues, with buttons to process or clear them."""
+    text, markup = _queue_view(*await _queued(update.effective_chat.id))
+    await _msg(update).reply_text(text, reply_markup=markup)
+
+
+async def queue_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """que:text|voice — make the note; que:clear → que:yes:<last id> or que:no."""
+    query = update.callback_query
+    await query.answer()
+    action, _, arg = query.data[4:].partition(":")
+    if action in ("text", "voice"):
+        await query.edit_message_reply_markup(None)  # no double taps
+        await _process_queue(action, update, context)
+        return
+    texts, voices = await _queued(update.effective_chat.id)
+    if action == "clear" and (texts or voices):
+        last = max(it["id"] for it in texts + voices)  # later arrivals survive
+        await query.edit_message_text(
+            f"Delete {len(texts)} text message(s) and {len(voices)} audio(s) from the queue?",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("Yes, delete", callback_data=f"que:yes:{last}"),
+                InlineKeyboardButton("Keep them", callback_data="que:no"),
+            ]]),
+        )
+    elif action == "yes" and arg.isdigit():
+        gone = [it for it in texts + voices if it["id"] <= int(arg)]
+        await asyncio.to_thread(pending_delete, [it["id"] for it in gone])
+        for it in gone:
+            if it["item_type"] == "voice":
+                path, _ = _staging_entry(it["content"])
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError as e:
+                    logger.warning("Could not delete staging file: %s", e)
+        await query.edit_message_text(f"🗑️ Removed {len(gone)} item(s) from the queue.")
+    else:
+        text, markup = _queue_view(texts, voices)
+        await query.edit_message_text(text, reply_markup=markup)
 
 
 # ---- /organize (Task 3) ----
@@ -1279,13 +1184,22 @@ async def organize_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text("❌ Cancelled — nothing was moved.")
         return
 
-    await query.edit_message_text("🧹 Moving notes…")
-    moved = await asyncio.to_thread(apply_merge, VAULT_PATH, plan)
-    context.user_data.pop("organize_plan", None)
     await query.edit_message_text(
-        f"✅ Organized! {moved} notes moved.\n"
-        "Frontmatter updated, old categories kept as tags; a git commit was written."
+        "🧹 Moving notes slowly (Google Drive rate limits)… this can take a few minutes."
     )
+    report = await asyncio.to_thread(apply_merge_report, VAULT_PATH, plan)
+    context.user_data.pop("organize_plan", None)
+    lines = [f"✅ Organized: {report.moved} notes moved."]
+    if report.aborted:
+        lines[0] = f"⚠️ Stopped after repeated errors: {report.moved} notes moved."
+        lines.append("Google Drive / the vault mount looks unhealthy — check it, then run /organize again.")
+    elif report.remaining:
+        lines.append(f"{report.remaining} notes left — run /organize again to continue.")
+    if report.failed and not report.aborted:
+        lines.append(f"{report.failed} notes could not be moved (see logs).")
+    lines.append("Old categories kept as tags. Undo list saved on the server"
+                 + (f": {report.journal}" if report.journal else "."))
+    await query.edit_message_text("\n".join(lines))
 
 
 SOCIAL_JOB_TIMEOUT = 1500  # s: download + 20 images in chunks of 4 (2 at a time) + note
@@ -1352,7 +1266,7 @@ async def _link_job(update, context, url, status):
         thumb_rel = "" if attachments else await _fetch_thumbnail(
             og_image, hashlib.sha1(url.encode()).hexdigest()[:16]
         )
-        detail = context.user_data.get("detail_level") or "summarize"
+        detail = _detail_level(update, "summarize")
         result = await analyze_and_save(
             update, context, llm_text, detail,
             source=url, source_type=source_type, source_kind="document",
@@ -1373,13 +1287,17 @@ async def _link_job(update, context, url, status):
 
 async def _text_note_job(update, context, text, detail, status):
     """Turn a plain-text thought into a structured, categorized note."""
+    # "raw" keeps its input verbatim, so it gets everything and needs no appendix.
+    limit = len(text) if detail == "raw" else MAX_NOTE_CHARS
     return await analyze_and_save(
-        update, context, text[:12000], detail,
+        update, context, text[:limit], detail,
         source="telegram-text::manual note",
         source_type="text",
         source_kind="text",
-        fingerprint=compute_text_fingerprint(text[:12000]),
+        fingerprint=compute_text_fingerprint(text),
         force=_wants_force(text),
+        raw_text=text if len(text) > limit else "",
+        raw_heading="Full text",
     )
 
 
@@ -1425,15 +1343,12 @@ async def handle_voice(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # Caption /audio or /voice → transcribe & create the note immediately
     # (unified with /image-style captions; voice note and audio file alike).
     if caption.lower().lstrip("/").startswith(("audio", "voice")):
-        status = StatusMessage(await update.message.reply_text("🎙️ Transcribing audio…"))
         item = {
             "id": 0,
             "content": _staging_content(str(local_path), getattr(media, "file_id", "")),
             "received_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
-        await run_with_deadline(
-            status, _voice_queue_job(update, context, [item], status)
-        )
+        await _process_queue("voice", update, context, now=item)
         return
 
     n = await asyncio.to_thread(
@@ -1450,7 +1365,7 @@ async def _voice_research_job(update, context, media, status):
     """Download → transcribe → deep research (kept for 'research' captions)."""
     with tempfile.TemporaryDirectory() as tmp:
         file_obj = await media.get_file()
-        local_path = await file_obj.download_to_drive(tmp)
+        local_path = await _download_into(media, file_obj, tmp)
         try:
             transcript = await transcribe_audio(local_path)
         except TranscriptionError as e:
@@ -1674,7 +1589,7 @@ def _once(key, coro):
 async def _process_youtube(update, context, url):
     """YouTube link → free caption transcript → knowledge note with video info."""
     video_id = extract_youtube_id(url) or ""
-    detail = context.user_data.get("detail_level") or "summarize"
+    detail = _detail_level(update, "summarize")
     fingerprint = compute_url_fingerprint(url)
     if await _reject_duplicate(update, fingerprint, _wants_force(url)):
         return
@@ -1832,7 +1747,7 @@ async def _video_job(update, context, video, status):
     """Download → ffmpeg audio → Whisper → summarize (under deadline)."""
     with tempfile.TemporaryDirectory() as tmp:
         file_obj = await video.get_file()
-        local_path = await file_obj.download_to_drive(tmp)
+        local_path = await _download_into(video, file_obj, tmp)
         fingerprint = await asyncio.to_thread(compute_file_fingerprint, local_path)
         caption = (update.message.caption or "").strip()
         if await _reject_duplicate(update, fingerprint, _wants_force(caption)):
@@ -1853,7 +1768,7 @@ async def _video_job(update, context, video, status):
             await status.fail(f"Transcription failed: {redact(e)}")
             return
 
-    detail = derive_detail_level(caption) if caption else context.user_data.get("detail_level", "detailed")
+    detail = derive_detail_level(caption) if caption else _detail_level(update, "detailed")
     name = Path(local_path).name
     title = getattr(video, "file_name", None) or "Telegram video"
 
@@ -1901,8 +1816,11 @@ async def _video_job(update, context, video, status):
 def _save_attachment(local_path: str):
     """Copy original document into the vault's Attachments folder."""
     try:
-        dest = ATTACHMENTS_DIR / Path(local_path).name
-        shutil.copy2(local_path, dest)
+        src = Path(local_path)
+        dest = ATTACHMENTS_DIR / src.name
+        if dest.exists() and dest.stat().st_size != src.stat().st_size:
+            dest = dest.with_name(f"{src.stem}-{time.time_ns()}{src.suffix}")  # keep both files
+        shutil.copy2(src, dest)
         return str(dest.relative_to(VAULT_PATH))
     except Exception as e:
         logger.error(f"Could not store attachment: {e}")
@@ -2201,7 +2119,7 @@ async def analyze_and_save(
         )
     except ProviderRateLimitError as e:
         logger.error(f"Rate Limit or Quota Exceeded: {e}")
-        await update.message.reply_text(await _quota_error_text(e))
+        await _msg(update).reply_text(await _quota_error_text(e))
         e.handled = True
         raise e
     except AllProvidersFailedError as e:
@@ -2211,14 +2129,14 @@ async def analyze_and_save(
         raise e
     except Exception as e:
         logger.error("AI analysis failed: %s", e, exc_info=True)
-        await update.message.reply_text(
+        await _msg(update).reply_text(
             "❌ AI analysis failed. The error was logged — run /models to check providers."
         )
         e.handled = True
         raise e
 
     if not note_dict:
-        await update.message.reply_text("❌ AI analysis returned nothing. Check logs.")
+        await _msg(update).reply_text("❌ AI analysis returned nothing. Check logs.")
         raise ValueError("AI analysis returned nothing")
 
     note_dict["source"] = source
@@ -2230,9 +2148,16 @@ async def analyze_and_save(
         note_dict["thumbnail"] = thumbnail
         note_dict["content"] = f"![[{thumbnail}]]\n\n{note_dict.get('content', '')}"
 
+    preview = (note_dict.get("content") or "")[:400]
+    # Part of the one write, so the emergency copy and the search index have it too.
+    raw = (raw_text or "").strip()
+    if raw:
+        note_dict["content"] = (
+            f"{note_dict.get('content', '')}\n\n---\n\n## {raw_heading}\n\n{raw}")
+
     note_path = write_note_to_vault(note_dict)
     if not note_path:
-        await update.message.reply_text("❌ Could not write to Obsidian vault.")
+        await _msg(update).reply_text("❌ Could not write to Obsidian vault.")
         raise OSError("Could not write to vault")
     # v1.12 safety net: write_note_to_vault() mirrors every note into the
     # persistent agent-data volume, so a broken rclone/mount chain can't lose it.
@@ -2240,39 +2165,21 @@ async def analyze_and_save(
     if fingerprint:
         await arecord_processed(fingerprint, source_type, source, note_path)
 
-    # Append the raw transcript (or any raw text) at the end of the note.
-    if raw_text and raw_text.strip():
-        try:
-            note_file = (Path(VAULT_PATH) / note_path)
-            with open(note_file, "a", encoding="utf-8") as f:
-                f.write(
-                    "\n\n---\n\n"
-                    f"## {raw_heading}\n\n"
-                    f"{raw_text.strip()}\n"
-                )
-            logger.info("Appended raw transcript (%d chars) to %s",
-                        len(raw_text.strip()), note_path)
-            note_dict["_raw_appended"] = True
-        except Exception as e:
-            logger.error(f"Could not append raw transcript to {note_path}: {e}",
-                         exc_info=True)
-
-    preview = (note_dict.get("content") or "")[:400]
     msg = f"✅ Saved to vault!\n📂 {note_path}\n\n📝 {note_dict.get('title')}\n---\n{preview}"
     meta = note_dict.get("_meta_info", {})
     if meta:
         model_used = meta.get("model", "unknown")
         usage = meta.get("usage")
         if usage:
-            msg += f"\n\n🤖 Modelo: {model_used} | Tokens: {usage.get('total_tokens', 0)} ({usage.get('prompt_tokens', 0)} in, {usage.get('completion_tokens', 0)} out)"
+            msg += f"\n\n🤖 Model: {model_used} | Tokens: {usage.get('total_tokens', 0)} ({usage.get('prompt_tokens', 0)} in, {usage.get('completion_tokens', 0)} out)"
         else:
-            msg += f"\n\n🤖 Modelo: {model_used} (Tokens não reportados)"
+            msg += f"\n\n🤖 Model: {model_used} (tokens not reported)"
     
     if low_disk(VAULT_PATH):
         msg += f"\n\n⚠️ Disk space low: {format_disk(VAULT_PATH)}"
-    if note_dict.get("_raw_appended"):
-        msg += "\n\n📜 Full transcript appended to the note."
-    await update.message.reply_text(
+    if raw:
+        msg += f"\n\n📜 Added to the note: {raw_heading.lstrip('📜 ')}."
+    await _msg(update).reply_text(
         msg,
         disable_web_page_preview=True,
     )
@@ -2293,8 +2200,8 @@ async def _quota_error_text(e: Exception) -> str:
     """
     provider = getattr(e, "provider", "unknown")
     text = (
-        f"⚠️ Quota excedida ou Rate Limit atingido no provider {provider}. "
-        "Tente novamente mais tarde."
+        f"⚠️ Quota or rate limit reached on provider {provider}. "
+        "Please try again later."
     )
     try:
         report = await validate_and_autoswitch()
@@ -2307,19 +2214,6 @@ async def _quota_error_text(e: Exception) -> str:
 
 
 # ---- Disk-space monitoring (Task: warn when free space < 20%) ----
-
-async def disk_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Manual /disk — report current vault disk usage."""
-    pct = await asyncio.to_thread(free_percent, VAULT_PATH)
-    if pct is None:
-        await update.message.reply_text("Could not read disk stats.")
-        return
-    text = format_disk(VAULT_PATH)
-    if pct * 100 < float(os.getenv("DISK_WARN_THRESHOLD_PCT", "20")):
-        await update.message.reply_text(f"Low disk!\n{text}")
-    else:
-        await update.message.reply_text(f"Disk OK\n{text}")
-
 
 async def disk_check_job(context: ContextTypes.DEFAULT_TYPE):
     """Runs every DISK_JOB_HOURS: proactively alert if disk is low (anti-spam)."""
@@ -2348,14 +2242,23 @@ async def _maybe_send_disk_alert(bot):
 
 async def dashboard_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Rebuild Recent Notes.md at the vault root (newest per category)."""
-    path = await asyncio.to_thread(write_dashboard, VAULT_PATH)
+    status = StatusMessage(await _msg(update).reply_text("📊 Rebuilding the dashboard…"))
+    try:
+        await run_with_deadline(status, _dashboard_job(status))
+    except Exception as e:
+        logger.error(f"Dashboard command failed: {e}", exc_info=True)
+        await status.fail("Could not rebuild the dashboard. The error was logged.")
+
+
+async def _dashboard_job(status):
+    path = await _blocking("dashboard", write_dashboard, VAULT_PATH)
     if path:
-        await update.message.reply_text(
+        await status.update(
             f"📊 Dashboard updated (last {DASHBOARD_DAYS} day(s)):\n"
             f"📄 {path.name} — open it in Obsidian to see the newest notes per category."
         )
     else:
-        await update.message.reply_text(
+        await status.update(
             f"No notes created in the last {DASHBOARD_DAYS} day(s) — nothing to show yet."
         )
 
@@ -2393,15 +2296,24 @@ async def model_refresh_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def note_index_job(context: ContextTypes.DEFAULT_TYPE):
     """Periodic vault -> local index sync. Never raises."""
+    global _last_index_sync
     try:
         counts = await asyncio.to_thread(note_index.sync_vault, VAULT_PATH)
+        _last_index_sync = counts
         logger.info("Note index sync: %s", counts)
     except Exception as e:
+        _last_index_sync = {"errors": 1}
         logger.warning("Note index sync failed: %s", e)
 
 
 async def post_init(application: Application):
-    """Startup tasks: schedule disk checks, dashboard refresh, and daily model refresh."""
+    """Startup tasks: command menu, disk checks, dashboard refresh, daily model refresh."""
+    try:
+        await application.bot.set_my_commands(
+            [BotCommand(c.name, c.description) for c in COMMANDS])
+    except Exception as e:
+        logger.warning("Could not set the command menu: %s", e)
+
     if application.job_queue:
         application.job_queue.run_repeating(
             disk_check_job,
@@ -2436,6 +2348,23 @@ async def post_init(application: Application):
     await _maybe_send_disk_alert(application.bot)
 
 
+def register_commands(app):
+    """One CommandHandler per entry of commands_registry (aliases included)."""
+    callbacks = {
+        "ask": ask_command, "colors": colors_command, "dashboard": dashboard_command,
+        "detail": detail_command, "export": export_command, "find": find_command,
+        "help": help_command, "learn": learn_command, "models": models_command,
+        "organize": organize_command, "queue": queue_command, "research": research_command,
+        "status": status_command, "text": text_note_command, "tools": tools_command,
+        "voice": voice_note_command,
+    }
+    slow = {"dashboard", "export", "status"}  # must not hold up other updates
+    for c in COMMANDS:
+        app.add_handler(CommandHandler(
+            [c.name, *c.aliases], callbacks[c.name], block=c.name not in slow))
+    app.add_handler(CommandHandler("start", start_command))
+
+
 def main():
     """Start the Telegram bot."""
     setup_error_logging()
@@ -2450,29 +2379,10 @@ def main():
     # Allowlist guard — group -1 runs before every other handler and stops
     # propagation for unauthorized senders.
     app.add_handler(TypeHandler(Update, make_guard(ALLOWED_IDS)), group=-1)
-    app.add_handler(CommandHandler("start", start_command))
-    app.add_handler(CommandHandler("help", start_command))
-    app.add_handler(CommandHandler("models", models_command))
-    app.add_handler(CommandHandler("disk", disk_command))
-    app.add_handler(CommandHandler("vault", vault_command))
-    app.add_handler(CommandHandler("vaultsync", vaultsync_command))
-    app.add_handler(CommandHandler("syncstatus", syncstatus_command))
-    app.add_handler(CommandHandler("export", export_command))
-    app.add_handler(CommandHandler("text", text_note_command))
-    app.add_handler(CommandHandler("voice", voice_note_command))
-    app.add_handler(CommandHandler("audio", voice_note_command))
-    app.add_handler(CommandHandler("queue", queue_command))
-    app.add_handler(CommandHandler("organize", organize_command))
-    app.add_handler(CommandHandler("dashboard", dashboard_command))
+    register_commands(app)
     app.add_handler(CallbackQueryHandler(organize_callback, pattern=r"^org:(yes|no)$"))
-    for cmd in ("summarize", "detailed", "precise", "raw", "book", "handwritten"):
-        app.add_handler(CommandHandler(cmd, set_detail_command))
-    app.add_handler(CommandHandler("learn", learn_command))
-    app.add_handler(CommandHandler("research", research_command))
-    app.add_handler(CommandHandler("ask", ask_command))
-    app.add_handler(CommandHandler("find", find_command))
-    app.add_handler(CommandHandler("tools", tools_command))
-    app.add_handler(CommandHandler("colors", colors_command))
+    app.add_handler(CallbackQueryHandler(detail_callback, pattern=r"^det:"))
+    app.add_handler(CallbackQueryHandler(queue_callback, pattern=r"^que:"))
     app.add_handler(CallbackQueryHandler(model_choice_callback, pattern=r"^swm:(\d+|auto)$"))
     app.add_handler(CallbackQueryHandler(model_tools_callback, pattern=r"^mdl:(test|reset)$"))
     app.add_handler(MessageHandler(filters.Document.ALL, handle_document))
@@ -2486,7 +2396,8 @@ def main():
     app.add_handler(MessageHandler(filters.ALL, handle_unsupported))
     app.add_error_handler(on_error)
     logger.info("Bot started. Current LLM model: %s", get_current_model())
-    app.run_polling()
+    # No edited messages: handlers expect update.message, an edit would crash them.
+    app.run_polling(allowed_updates=["message", "callback_query"])
 
 
 async def handle_unsupported(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2546,7 +2457,7 @@ async def _redownload_staging(update, context, file_id: str, index: int) -> Opti
     try:
         staging.mkdir(parents=True, exist_ok=True)
         file_obj = await context.bot.get_file(file_id)
-        p = await file_obj.download_to_drive(staging)
+        p = await _download_into(None, file_obj, staging)
         logger.info("Re-downloaded missing staging file %d: %s", index, Path(p).name)
         return str(p)
     except Exception as e:
@@ -2561,6 +2472,10 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
         update.message.media_group_id if update.message else None,
         [p.file_size for p in (update.message.photo or [])],
     )
+    # Commands in captions don't reach CommandHandler.
+    if (update.message.caption or "").strip().lower().startswith("/learn"):
+        await learn_command(update, context)
+        return
     media_group_id = update.message.media_group_id
     if media_group_id:
         # Album members are aggregated into ONE event — no per-photo rate limit,
@@ -2680,6 +2595,21 @@ class FileTooBigError(PhotoDownloadError):
     """Media exceeds the Telegram Bot API 20MB download limit."""
 
 
+async def _download_into(media, file_obj, dest_dir) -> str:
+    """Download into dest_dir under the file's own name, never overwriting.
+
+    download_to_drive() needs a file path: given a directory it raises.
+    """
+    name = Path(getattr(media, "file_name", None) or "").name[-120:]
+    if not name.strip(". "):
+        suffix = Path(getattr(file_obj, "file_path", None) or "").suffix
+        name = f"{getattr(file_obj, 'file_unique_id', None) or 'file'}{suffix}"
+    dest = Path(dest_dir) / name
+    if dest.exists():
+        dest = dest.with_name(f"{dest.stem}-{time.time_ns()}{dest.suffix}")
+    return str(await file_obj.download_to_drive(dest))
+
+
 async def _download_telegram_file(media, dest_dir: str, what: str = "file") -> str:
     """Robustly download a Telegram File to dest_dir.
 
@@ -2698,7 +2628,7 @@ async def _download_telegram_file(media, dest_dir: str, what: str = "file") -> s
     for attempt in (1, 2):
         try:
             file_obj = await media.get_file()
-            return await file_obj.download_to_drive(dest_dir)
+            return await _download_into(media, file_obj, dest_dir)
         except Exception as e:
             last_exc = e
             logger.warning(
@@ -2710,7 +2640,8 @@ async def _download_telegram_file(media, dest_dir: str, what: str = "file") -> s
     try:
         file_obj = await media.get_file()
         buf = await file_obj.download_as_bytearray()
-        dest = Path(dest_dir) / f"{what.replace(' ', '_')}.bin"
+        suffix = Path(getattr(media, "file_name", None) or "").suffix or ".bin"
+        dest = Path(dest_dir) / f"{what.replace(' ', '_').replace('/', '-')}-{time.time_ns()}{suffix}"
         dest.write_bytes(bytes(buf))
         logger.info("%s downloaded via memory fallback (%d bytes)", what, len(buf))
         return str(dest)

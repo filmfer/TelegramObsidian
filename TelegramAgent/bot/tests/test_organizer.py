@@ -13,8 +13,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+# Fast, isolated runs: no pacing, journal + emergency export in temp dirs.
+_SIDE = tempfile.mkdtemp(prefix="organize-side-")
+os.environ["ORGANIZE_DELAY_S"] = "0"
+os.environ["ORGANIZE_JOURNAL_DIR"] = os.path.join(_SIDE, "journal")
+os.environ["EMERGENCY_EXPORT_DIR"] = os.path.join(_SIDE, "export")
+
 from storage.vault_organizer import (  # noqa: E402
     apply_merge,
+    apply_merge_report,
     build_merge_plan,
     load_taxonomy,
     make_keyword_suggester,
@@ -133,6 +140,54 @@ with tempfile.TemporaryDirectory() as td:
     (vault / "LLM-Notes" / "n.md").write_text("---\ncategory: LLM-Notes\n---\nx\n")
     plan = build_merge_plan(str(vault), make_keyword_suggester())
     check("Keyword suggestion LLM-Notes → AI", any(m[0] == "LLM-Notes" and m[1] == "AI" for m in plan))
+
+# ---- FUSE safety: cap per run, abort on repeated errors, no git ----
+FIN_NOTE = "---\ncategory: Finance\n---\nx\n"
+ODD_NOTE = "---\ncategory: OddStuff\n---\nbody\n"
+
+
+def _sparse_vault(td: str, n_odd: int) -> Path:
+    v = Path(td)
+    (v / "Finance").mkdir()
+    for i in range(4):
+        (v / "Finance" / f"f{i}.md").write_text(FIN_NOTE, encoding="utf-8")
+    (v / "OddStuff").mkdir()
+    for i in range(n_odd):
+        (v / "OddStuff" / f"o{i}.md").write_text(ODD_NOTE, encoding="utf-8")
+    return v
+
+PLAN = [("OddStuff", "Finance", 3)]
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 3)
+    os.environ["ORGANIZE_MAX_NOTES"] = "2"
+    r = apply_merge_report(str(v), PLAN)
+    os.environ.pop("ORGANIZE_MAX_NOTES")
+    check("Cap: only ORGANIZE_MAX_NOTES moved", r.moved == 2 and r.remaining == 1)
+    check("Cap: unmoved note stays in source", len(list((v / "OddStuff").glob("*.md"))) == 1)
+    check("No .git created in vault", not (v / ".git").exists())
+    check("Journal written outside the vault",
+          r.journal is not None and Path(r.journal).is_file() and not r.journal.startswith(str(v)))
+    check("Moved note mirrored to emergency export",
+          (Path(os.environ["EMERGENCY_EXPORT_DIR"]) / "Finance" / "o0.md").is_file())
+
+with tempfile.TemporaryDirectory() as td:
+    v = _sparse_vault(td, 5)
+    orig_write = Path.write_text
+
+    def _broken_write(self, *a, **k):  # simulate a dead rclone mount for the vault
+        if str(self).startswith(str(v)):
+            raise OSError(5, "Input/output error")
+        return orig_write(self, *a, **k)
+
+    Path.write_text = _broken_write  # type: ignore[method-assign]
+    try:
+        r = apply_merge_report(str(v), PLAN)
+    finally:
+        Path.write_text = orig_write  # type: ignore[method-assign]
+    check("Abort after 3 consecutive errors", r.aborted and r.failed == 3 and r.moved == 0)
+    check("Abort: no note lost (all still in source)",
+          len(list((v / "OddStuff").glob("*.md"))) == 5)
 
 suggest = make_keyword_suggester()
 check("Keyword suggester no match → None", suggest("MiscNotes", ["AI", "Programming"]) is None)

@@ -124,6 +124,16 @@ def set_current_model(model: str) -> None:
     logger.info(f"Current LLM model set to: {model}")
 
 
+def get_detail_level(chat_id: int) -> Optional[str]:
+    return _load_config().get("detail_levels", {}).get(str(chat_id))
+
+
+def set_detail_level(chat_id: int, level: str) -> bool:
+    cfg = _load_config()
+    cfg.setdefault("detail_levels", {})[str(chat_id)] = level
+    return _save_config(cfg)
+
+
 def get_catalog() -> Dict[str, List[str]]:
     return _load_config().get("models_catalog", {})
 

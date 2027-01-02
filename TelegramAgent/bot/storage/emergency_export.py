@@ -20,7 +20,6 @@ import logging
 import os
 import re
 import shutil
-import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -195,7 +194,7 @@ def export_all() -> dict:
 def scan_hazardous_notes(vault_root: Optional[str] = None) -> List[str]:
     """List vault dirs that signal a sync/security hazard (e.g. _Backups).
 
-    Used by /vaultsync to warn that secrets (.env, rclone.conf) may be
+    Used by /status to warn that secrets (.env, rclone.conf) may be
     inside the Drive-synced vault — a credential-exposure risk.
     """
     root = Path(vault_root or os.getenv("OBSIDIAN_VAULT_PATH", "/data/vault"))
@@ -206,19 +205,3 @@ def scan_hazardous_notes(vault_root: Optional[str] = None) -> List[str]:
         if child.is_dir() and child.name in HAZARDOUS_VAULT_DIRS:
             found.append(str(child.relative_to(root)))
     return found
-
-
-def note_write_lag(days: int = 1) -> int:
-    """Count notes written within the last N days. 0 = no recent writes."""
-    vault_root = os.getenv("OBSIDIAN_VAULT_PATH", "/data/vault")
-    cutoff = time.time() - 86400 * max(0, days)
-    n = 0
-    for f in Path(vault_root).rglob("*.md"):
-        if any(part in _EXCLUDED_DIRS for part in f.relative_to(Path(vault_root)).parts):
-            continue
-        try:
-            if f.stat().st_mtime > cutoff:
-                n += 1
-        except Exception:
-            continue
-    return n

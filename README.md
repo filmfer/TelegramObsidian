@@ -70,9 +70,10 @@ Send with a caption or `/command`:
 | `/text` | Turn every queued text message into **one** note |
 | `/voice` · `/audio` | **One function, two names** — transcribe every queued audio into **one** note; used as a **caption** on a voice message or audio file it transcribes immediately (both work the same) |
 | `/image` *(caption on a photo or album)* | **Detailed image analysis** like the link flow — every original image embedded as a gallery in the note; free vision models first, paid Gemini as automatic fallback; your active text model is restored afterwards |
-| `/queue` | See what's waiting in the queues |
-| `/disk` | Check vault disk usage & warnings if space < 20% |
-| `/vault` | Verify vault sync health — mount status, write test, disk space, recent notes |
+| `/queue` | Preview the queues, with buttons to create the note or clear them |
+| `/detail [level]` | Choose how detailed notes are (saved per chat) |
+| `/status` | Health report: vault mount, write test, recent notes, queue, server disk, AI model |
+| `/help [command]` | All commands by section, or how to use one |
 | `/research <topic>` | Deep web research with cited sources |
 | `/models` | List working LLM models, tap to switch instantly |
 | `/organize preview` | Show which sparse category folders would be merged |
@@ -107,11 +108,11 @@ Send with a caption or `/command`:
 
 | Tool | Where | What it does |
 |---|---|---|
-| `/vault` | Telegram | Check vault access, write test, disk space, recent notes |
+| `/status` | Telegram | Mount, write test, recent notes, server disk; never blocks on a hanging mount |
 | `vault-health.sh` | Host (VPS) | Full diagnostic with `--fix` to auto-restart container |
 | `diagnose_rclone.sh` | Host (VPS) | 14 detailed checks including PATH MISMATCH detection |
 
-Run `/vault` in Telegram anytime to verify notes are being saved. If you see "Vault NOT accessible", run `bash vault-health.sh --fix` on the host.
+Run `/status` in Telegram anytime to verify notes are being saved. If the vault drive is not working, run `bash vault-health.sh --fix` on the host.
 
 ### ⚡ Sync imediato p/ Google Drive (v1.13)
 
@@ -141,8 +142,8 @@ sudo systemctl enable --now sync-immediate
 systemctl status sync-immediate              # o watchdog corre?
 tail -f /var/log/sync-immediate.log          # a cada ficheiro enviado: "SYNCED: <rel>"
 ```
-No **Telegram**: `/syncstatus` mostra estado do watchdog + mount + últimas entradas;
-`/syncstatus force` corre um `rclone copy` completo do vault ao Drive.
+In **Telegram**, `/status` checks the vault mount and writes; the watchdog itself runs on the
+host, so inspect it with the commands above.
 
 > **Verify it works in seconds:** creada una nota no vault (ou envia uma ao bot); em
 > ~1-2s aparece `SYNCED: …` no log e o ficheiro já está no Drive.
@@ -451,7 +452,7 @@ are "keepers" (biggest first); sparse folders are matched to broad categories vi
 `config/category_taxonomy.yaml`: `manual:` mappings first, then `keyword:` rules
 (e.g. `LLM-Notes` → AI), never touching `protected:` folders or `00_/90_/99_`. On apply:
 top-level notes move with **frontmatter rewrite** (category updated, old category kept as
-tag), **sub-category folders move intact** under the target, a single git commit records
+tag), **sub-category folders move intact** under the target, an undo journal records
 the change, and `_organize_log.md` documents the merge.
 
 ### 📊 `/dashboard`
@@ -464,9 +465,9 @@ created/modified within `DASHBOARD_DAYS` (default 7), groups them per category
 no Obsidian plugin needed, works on every device. The weekly job only rewrites the file;
 it never messages you.
 
-### 💾 `/disk`
+### 💾 Disk space
 
-**Use:** `/disk` anytime.
+**Use:** `/status` anytime (it reports the server's own volume).
 
 **How it works:** `shutil.disk_usage` on the vault path — free-percentage vs
 `DISK_WARN_THRESHOLD_PCT` (default 20%). Below it, the bot also alerts proactively every

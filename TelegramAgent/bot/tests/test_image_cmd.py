@@ -115,12 +115,12 @@ def main():
     # success path via mocked get_file/download_to_drive
     class FakeFile:
         async def download_to_drive(self, dest):
-            p = Path(dest) / "ok.jpg"
-            p.write_bytes(b"data")
-            return str(p)
+            Path(dest).write_bytes(b"data")  # PTB takes a FILE path
+            return dest
 
     class FakeMedia:
         file_size = 1024
+        file_name = "ok.jpg"
 
         async def get_file(self):
             return FakeFile()
@@ -173,8 +173,10 @@ def main():
 
     # 7. /audio command + caption immediate-transcription path
     src_text = Path(bot.__file__).read_text()
+    handlers = []
+    bot.register_commands(SimpleNamespace(add_handler=handlers.append))
     check("/audio command registered",
-          'CommandHandler("audio", voice_note_command)' in src_text)
+          any("audio" in h.commands and h.callback is bot.voice_note_command for h in handlers))
     check("captions starting with /audio or /voice transcribe immediately",
           'lstrip("/").startswith(("audio", "voice"))' in src_text or
           'startswith(("audio", "voice"))' in src_text)
@@ -187,25 +189,24 @@ def main():
     check("staging JSON stores path and file_id", p == "/app/data/staging/5/abc.oga" and fid == "AwAd-123")
     check("legacy plain-path content still parses", bot._staging_entry("/x/a.oga") == ("/x/a.oga", None))
 
-    # 9. Queue cleanup on unrecoverable error (text)
-    from storage.dedup_store import pending_add, pending_list, pending_clear
-    import importlib
-    tmpdb = tempfile.mktemp(suffix=".db")
-    os.environ["DEDUP_DB_PATH"] = tmpdb
-        # re-import so the module picks up the new path
-    import importlib, storage.dedup_store as _ds
-    importlib.reload(_ds)
-    _ds.init_db()
+    # 9. Queue lifecycle through /text: kept on failure, removed on success
+    from storage import dedup_store as ds
+    from unittest.mock import AsyncMock
+    ds.init_db()
     cid = 999001
-    _ds.pending_add(cid, "text", "hello")
-    _ds.pending_add(cid, "text", "world")
-    items_before = _ds.pending_list(cid, "text")
-    check("2 text items queued", len(items_before) == 2)
-    # Simulate what the fixed code does on terminal outcome (None = unrecoverable error)
-    ids = [it["id"] for it in items_before]
-    deleted = _ds.pending_delete(ids)
-    check("queue cleared after terminal outcome", deleted == 2 and len(_ds.pending_list(cid, "text")) == 0)
-    os.unlink(tmpdb)
+    ds.pending_add(cid, "text", "hello")
+    ds.pending_add(cid, "text", "world")
+    check("2 text items queued", len(ds.pending_list(cid, "text")) == 2)
+    status_msg = SimpleNamespace(edit_text=AsyncMock())
+    update = SimpleNamespace(
+        message=SimpleNamespace(reply_text=AsyncMock(return_value=status_msg)),
+        effective_chat=SimpleNamespace(id=cid))
+    with patch.object(bot, "analyze_and_save", AsyncMock(side_effect=RuntimeError("llm down"))):
+        asyncio_run(bot.text_note_command(update, SimpleNamespace(user_data={})))
+    check("queue kept after a failure", len(ds.pending_list(cid, "text")) == 2)
+    with patch.object(bot, "analyze_and_save", AsyncMock(return_value=True)):
+        asyncio_run(bot.text_note_command(update, SimpleNamespace(user_data={})))
+    check("queue cleared after success", ds.pending_list(cid, "text") == [])
 
     print(f"\n{sum(1 for _, ok in results if ok)}/{len(results)} checks passed")
     return 0 if all(ok for _, ok in results) else 1
@@ -224,12 +225,12 @@ async def _dl_ok(_td):
 
     class FakeFile:
         async def download_to_drive(self, dest):
-            p = Path(dest) / "ok.jpg"
-            p.write_bytes(b"data")
-            return str(p)
+            Path(dest).write_bytes(b"data")
+            return dest
 
     class FakeMedia:
         file_size = 1024
+        file_name = "ok.jpg"
 
         async def get_file(self):
             return FakeFile()
